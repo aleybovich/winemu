@@ -83,7 +83,7 @@ func (c *CPU) lcond(cc uint8) bool {
 		case 3:
 			r = lf.a <= lf.b
 		case 4:
-			r = lf.r&signBit[lf.sz] != 0
+			r = lf.r&signBit[lf.sz&15] != 0
 		case 6:
 			r = int64(signExt(lf.a, lf.sz)) < int64(signExt(lf.b, lf.sz))
 		case 7:
@@ -99,9 +99,9 @@ func (c *CPU) lcond(cc uint8) bool {
 		case 2, 3:
 			r = lf.r == 0
 		case 4, 6:
-			r = lf.r&signBit[lf.sz] != 0
+			r = lf.r&signBit[lf.sz&15] != 0
 		case 7:
-			r = lf.r == 0 || lf.r&signBit[lf.sz] != 0
+			r = lf.r == 0 || lf.r&signBit[lf.sz&15] != 0
 		default:
 			c.flags()
 			return c.cond(cc)
@@ -111,7 +111,7 @@ func (c *CPU) lcond(cc uint8) bool {
 		case 2:
 			r = lf.r == 0
 		case 4:
-			r = lf.r&signBit[lf.sz] != 0
+			r = lf.r&signBit[lf.sz&15] != 0
 		default:
 			c.flags()
 			return c.cond(cc)
@@ -125,7 +125,7 @@ func (c *CPU) lcond(cc uint8) bool {
 
 // aluL is alu with lazy flags; ADC and SBB (which read CF) stay eager.
 func (c *CPU) aluL(op uint8, a, b uint64, sz uint8) uint64 {
-	m := sizeMask[sz]
+	m := sizeMask[sz&15]
 	a &= m
 	b &= m
 	var r uint64
@@ -153,11 +153,11 @@ func (c *CPU) aluL(op uint8, a, b uint64, sz uint8) uint64 {
 }
 
 func (c *CPU) logicL(r uint64, sz uint8) {
-	c.lf = lazyFlags{kind: lfLogic, sz: sz, r: r & sizeMask[sz]}
+	c.lf = lazyFlags{kind: lfLogic, sz: sz, r: r & sizeMask[sz&15]}
 }
 
 func (c *CPU) incdecL(dec uint8, v uint64, sz uint8) uint64 {
-	m := sizeMask[sz]
+	m := sizeMask[sz&15]
 	v &= m
 	cf := c.carry()
 	if dec == 0 {
@@ -185,7 +185,7 @@ func (c *CPU) shiftL(op uint8, a, n uint64, sz uint8) uint64 {
 	if n == 0 {
 		return a
 	}
-	m := sizeMask[sz]
+	m := sizeMask[sz&15]
 	a &= m
 	var r uint64
 	switch op {

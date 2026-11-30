@@ -58,7 +58,7 @@ func (c *CPU) movx(o *op, v uint64) {
 	if o.sub != 0 {
 		v = signExt(v, s)
 	}
-	c.setR(o.r, 0, o.sz, v&sizeMask[o.sz])
+	c.setR(o.r, 0, o.sz, v&sizeMask[o.sz&15])
 }
 
 func opMovxR(c *CPU, o *op) bool {
@@ -77,7 +77,7 @@ func opCmovR(c *CPU, o *op) bool {
 	if c.lcond(o.sub) {
 		c.setR(o.r, 0, o.sz, v)
 	} else if o.sz == 4 {
-		c.R[o.r] &= 0xFFFFFFFF
+		c.R[o.r&15] &= 0xFFFFFFFF
 	}
 	return false
 }
@@ -88,7 +88,7 @@ func opCmovM(c *CPU, o *op) bool {
 	if c.lcond(o.sub) {
 		c.setR(o.r, 0, o.sz, v)
 	} else if o.sz == 4 {
-		c.R[o.r] &= 0xFFFFFFFF
+		c.R[o.r&15] &= 0xFFFFFFFF
 	}
 	return false
 }
@@ -132,7 +132,7 @@ func opCwde(c *CPU, o *op) bool {
 
 func opCdq(c *CPU, o *op) bool {
 	v := uint64(0)
-	if c.getR(RAX, 0, o.sz)&signBit[o.sz] != 0 {
+	if c.getR(RAX, 0, o.sz)&signBit[o.sz&15] != 0 {
 		v = ^uint64(0)
 	}
 	c.setR(RDX, 0, o.sz, v)
@@ -143,15 +143,14 @@ func opCdq(c *CPU, o *op) bool {
 
 func opPush(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	c.push64(c.R[o.r])
+	c.push64(c.R[o.r&15])
 	return c.stored(o)
 }
 
 func opPop(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	v := c.mc.R64(c.Mem, c.R[RSP])
-	c.R[RSP] += 8
-	c.R[o.r] = v
+	v := c.pop()
+	c.R[o.r&15] = v
 	return false
 }
 
@@ -165,9 +164,9 @@ func opPushRM(c *CPU, o *op) bool {
 	c.IP0 = o.ip
 	var v uint64
 	if o.mem {
-		v = c.mc.R64(c.Mem, c.opEA(o))
+		v = c.rdMem(c.opEA(o), 8)
 	} else {
-		v = c.R[o.rm]
+		v = c.R[o.rm&15]
 	}
 	c.push64(v)
 	return c.stored(o)
@@ -176,7 +175,7 @@ func opPushRM(c *CPU, o *op) bool {
 func opLeave(c *CPU, o *op) bool {
 	c.IP0 = o.ip
 	c.R[RSP] = c.R[RBP]
-	c.R[RBP] = c.Pop()
+	c.R[RBP] = c.pop()
 	return false
 }
 
@@ -205,20 +204,20 @@ func opCall(c *CPU, o *op) bool {
 
 func opRet(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	c.RIP = c.Pop()
+	c.RIP = c.pop()
 	return true
 }
 
 func opRetN(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	c.RIP = c.Pop()
+	c.RIP = c.pop()
 	c.R[RSP] += o.imm
 	return true
 }
 
 func opCallIndR(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	t := c.R[o.rm]
+	t := c.R[o.rm&15]
 	c.push64(o.next)
 	c.RIP = t
 	return true
@@ -226,19 +225,19 @@ func opCallIndR(c *CPU, o *op) bool {
 
 func opCallIndM(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	t := c.mc.R64(c.Mem, c.opEA(o))
+	t := c.rdMem(c.opEA(o), 8)
 	c.push64(o.next)
 	c.RIP = t
 	return true
 }
 
 func opJmpIndR(c *CPU, o *op) bool {
-	c.RIP = c.R[o.rm]
+	c.RIP = c.R[o.rm&15]
 	return true
 }
 
 func opJmpIndM(c *CPU, o *op) bool {
 	c.IP0 = o.ip
-	c.RIP = c.mc.R64(c.Mem, c.opEA(o))
+	c.RIP = c.rdMem(c.opEA(o), 8)
 	return true
 }

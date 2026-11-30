@@ -48,6 +48,7 @@ func (c *CPU) exec0F() {
 	case 0x04: // private hypercall: 0F 04 imm32
 		idx := c.f32()
 		c.Hyper(c, idx)
+		c.mc.Sync(c.Mem) // API code may have unmapped or decommitted memory
 	case 0x05:
 		c.fault(ExcIllegalInstr, "syscall not supported")
 	case 0x01:
@@ -186,9 +187,15 @@ func (c *CPU) exec0F() {
 		c.wrRM(s, r)
 	case 0xC3: // MOVNTI
 		c.decodeModRM(0)
+		if !c.isMem { // memory only
+			c.ud()
+		}
 		c.wrRM(sz, c.getReg(c.reg, sz))
 	case 0xC7:
 		c.decodeModRM(0)
+		if c.isMem != (c.reg&7 == 1) { // CMPXCHG8B/16B: memory only; RDRAND/RDSEED: register only
+			c.ud()
+		}
 		switch c.reg & 7 {
 		case 1:
 			if c.rex&8 != 0 && c.Mem.Shared(c.ea) { // CMPXCHG16B on shared memory
@@ -319,7 +326,9 @@ func (c *CPU) cpuid() {
 	leaf := uint32(c.R[RAX])
 	sub := uint32(c.R[RCX])
 	if c.CPUIDHook != nil {
-		if a, b, cc, d, ok := c.CPUIDHook(leaf, sub); ok {
+		a, b, cc, d, ok := c.CPUIDHook(leaf, sub)
+		c.mc.Sync(c.Mem) // Go-side hook code
+		if ok {
 			c.R[RAX], c.R[RBX], c.R[RCX], c.R[RDX] = uint64(a), uint64(b), uint64(cc), uint64(d)
 			return
 		}
@@ -362,19 +371,20 @@ func (c *CPU) cpuid() {
 func (c *CPU) group15() {
 	c.decodeModRM(0)
 	r := c.reg & 7
+	pf := c.ssePfx()
 	if !c.isMem {
-		// LFENCE / MFENCE / SFENCE and RDFSBASE etc.
-		if c.rep == 0xF3 {
-			switch r {
-			case 0:
-				c.setReg(c.rm, c.osz, c.FSBase)
-			case 1:
-				c.setReg(c.rm, c.osz, c.GSBase)
-			default:
-				c.ud()
-			}
+		// LFENCE (/5), MFENCE (/6), SFENCE (/7), unprefixed, and nothing else:
+		// CPUID has no FSGSBASE, so F3 /0../3 (RD/WRFSBASE, RD/WRGSBASE) are #UD
+		if pf != pNone || r < 5 {
+			c.ud()
 		}
 		return
+	}
+	switch {
+	case pf == p66 && r >= 6: // CLWB (/6), CLFLUSHOPT (/7): cache hints
+		return
+	case pf != pNone:
+		c.ud()
 	}
 	switch r {
 	case 0: // FXSAVE

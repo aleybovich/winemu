@@ -67,6 +67,7 @@ func (m *Memory) MapSection(base uint64, s *Section, off, size uint64, prot, kin
 		ci := base>>ChunkBits + i
 		m.shared[ci] = &shEntry{ci: ci, p: &s.chunks[first+i]}
 	}
+	m.newGen() // the shared map changed (Cache's shared table)
 	return r, nil
 }
 
@@ -75,6 +76,7 @@ func (m *Memory) unmapShared(r *Region) {
 		delete(m.shared, a>>ChunkBits)
 	}
 	m.shLast.Store(nil)
+	m.newGen() // a Cache's shared table may hold these chunks
 }
 
 // shEntry is a mapped shared chunk: its chunk number in this address space
@@ -115,6 +117,7 @@ func (m *Memory) sharedChunk(a uint64) *chunk {
 	}
 	n := new(chunk)
 	if p.CompareAndSwap(nil, n) {
+		sharedChunks.Add(1)
 		return n
 	}
 	return p.Load()

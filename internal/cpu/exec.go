@@ -46,7 +46,7 @@ func (c *CPU) exec1(op uint8) {
 			c.R[RSP] -= 2
 			c.mc.W16(c.Mem, c.R[RSP], uint16(c.R[r]))
 		} else {
-			c.Push(c.R[r])
+			c.push64(c.R[r])
 		}
 		return
 	case 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F:
@@ -56,7 +56,7 @@ func (c *CPU) exec1(op uint8) {
 			c.R[RSP] += 2
 			c.setReg(r, 2, uint64(v))
 		} else {
-			c.R[r] = c.Pop()
+			c.R[r] = c.pop()
 		}
 		return
 	case 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F:
@@ -106,7 +106,7 @@ func (c *CPU) exec1(op uint8) {
 			c.R[RSP] -= 2
 			c.mc.W16(c.Mem, c.R[RSP], uint16(v))
 		} else {
-			c.Push(signExt(v, 4))
+			c.push64(signExt(v, 4))
 		}
 	case 0x6A:
 		v := signExt(uint64(c.f8()), 1)
@@ -114,7 +114,7 @@ func (c *CPU) exec1(op uint8) {
 			c.R[RSP] -= 2
 			c.mc.W16(c.Mem, c.R[RSP], uint16(v))
 		} else {
-			c.Push(v)
+			c.push64(v)
 		}
 	case 0x69, 0x6B: // IMUL r, r/m, imm
 		il := immLen(sz)
@@ -197,7 +197,7 @@ func (c *CPU) exec1(op uint8) {
 		c.decodeModRM(0)
 	case 0x8F:
 		c.decodeModRM(0)
-		v := c.Pop()
+		v := c.pop()
 		c.wrRM(8, v)
 	case 0x90:
 		if c.rex&1 != 0 {
@@ -223,9 +223,9 @@ func (c *CPU) exec1(op uint8) {
 		c.setReg(RDX, sz, v)
 	case 0x9B: // FWAIT
 	case 0x9C:
-		c.Push(c.Flags&0x00FCFFD7 | 2)
+		c.push64(c.Flags&0x00FCFFD7 | 2)
 	case 0x9D:
-		v := c.Pop()
+		v := c.pop()
 		c.Flags = (c.Flags &^ 0x00244FD5) | (v & 0x00244FD5) | 2
 	case 0x9E: // SAHF
 		ah := (c.R[RAX] >> 8) & 0xD5
@@ -277,10 +277,10 @@ func (c *CPU) exec1(op uint8) {
 		c.wrRM(s, c.shift(c.reg&7, c.rdRM(s), n, s))
 	case 0xC2:
 		n := c.f16()
-		c.RIP = c.Pop()
+		c.RIP = c.pop()
 		c.R[RSP] += uint64(n)
 	case 0xC3:
-		c.RIP = c.Pop()
+		c.RIP = c.pop()
 	case 0xC6:
 		c.decodeModRM(1)
 		c.wrRM(1, uint64(c.f8()))
@@ -290,20 +290,20 @@ func (c *CPU) exec1(op uint8) {
 	case 0xC8: // ENTER
 		size := uint64(c.f16())
 		level := c.f8() & 31
-		c.Push(c.R[RBP])
+		c.push64(c.R[RBP])
 		fp := c.R[RSP]
 		for i := uint8(1); i < level; i++ {
 			c.R[RBP] -= 8
-			c.Push(c.mc.R64(c.Mem, c.R[RBP]))
+			c.push64(c.mc.R64(c.Mem, c.R[RBP]))
 		}
 		if level > 0 {
-			c.Push(fp)
+			c.push64(fp)
 		}
 		c.R[RBP] = fp
 		c.R[RSP] -= size
 	case 0xC9:
 		c.R[RSP] = c.R[RBP]
-		c.R[RBP] = c.Pop()
+		c.R[RBP] = c.pop()
 	case 0xCC:
 		c.RIP = c.IP0
 		panic(&Exception{Code: ExcBreakpoint, Addr: c.IP0})
@@ -351,7 +351,7 @@ func (c *CPU) exec1(op uint8) {
 		}
 	case 0xE8:
 		d := int64(int32(c.f32()))
-		c.Push(c.RIP)
+		c.push64(c.RIP)
 		c.RIP += uint64(d)
 	case 0xE9:
 		d := int64(int32(c.f32()))
@@ -599,13 +599,13 @@ func (c *CPU) group45(op uint8) {
 		c.incdec(r, c.osz)
 	case 2: // CALL r/m64
 		t := c.rdRM(8)
-		c.Push(c.RIP)
+		c.push64(c.RIP)
 		c.RIP = t
 	case 4: // JMP r/m64
 		c.RIP = c.rdRM(8)
 	case 6:
 		v := c.rdRM(8)
-		c.Push(v)
+		c.push64(v)
 	default:
 		c.ud()
 	}

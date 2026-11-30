@@ -57,7 +57,7 @@ func (e *Emu) accept(cond uint64) uint64 {
 	}
 	// the accepted socket inherits the listener's properties, incl. WSAEventSelect
 	ns := &sockObj{fd: nfd, af: s.af, typ: s.typ, proto: s.proto, overlapped: s.overlapped,
-		connected: true, bound: true, nonblock: s.nonblock,
+		connected: true, bound: true, nonblock: s.nonblock, reuseAddr: s.reuseAddr,
 		evt: s.evt, evMask: s.evMask, evEnabled: s.evMask, evOwner: e.netSt()}
 	h := e.addSocket(ns)
 	if addr != 0 {

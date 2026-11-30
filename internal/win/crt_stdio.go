@@ -393,7 +393,7 @@ func (c *CRT) fopen(name, mode string) (uint64, int) {
 		if err != nil {
 			return 0, errnoOf(err)
 		}
-		h = e.handles.add(&fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk})
+		h = e.handles.add(&fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, reg: hostRegular(f)})
 	}
 	fd := c.newFd(h, text, app, name)
 	return c.newStream(fd, read, write, app, text), 0
@@ -418,6 +418,7 @@ func (c *CRT) fclose(p uint64) int {
 		delete(c.files, p)
 		c.e.heap.freeBlock(p)
 		if f.tmpPath != "" {
+			hostFdc.forget(f.tmpPath)
 			os.Remove(f.tmpPath)
 		}
 	}
@@ -1370,7 +1371,7 @@ func init() {
 		if err != nil {
 			return 0
 		}
-		h := e.handles.add(&fileObj{f: f, host: f.Name(), kind: fileDisk, delClose: true})
+		h := e.handles.add(&fileObj{f: f, host: f.Name(), kind: fileDisk, reg: true, delClose: true})
 		fd := c(e).newFd(h, false, false, f.Name())
 		return c(e).newStream(fd, true, true, false, false)
 	})
@@ -1379,7 +1380,7 @@ func init() {
 		if err != nil {
 			return eacces
 		}
-		h := e.handles.add(&fileObj{f: f, host: f.Name(), kind: fileDisk, delClose: true})
+		h := e.handles.add(&fileObj{f: f, host: f.Name(), kind: fileDisk, reg: true, delClose: true})
 		fd := c(e).newFd(h, false, false, f.Name())
 		e.Mem.W64(e.Arg(0), c(e).newStream(fd, true, true, false, false))
 		return 0
@@ -1865,6 +1866,7 @@ func init() {
 			c(e).setErrno(eacces)
 			return ^uint64(0)
 		}
+		hostFdc.forget(host)
 		if err := os.Remove(host); err != nil {
 			c(e).setErrno(errnoOf(err))
 			return ^uint64(0)

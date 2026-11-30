@@ -14,6 +14,71 @@ const (
 	pF2
 )
 
+// Mandatory-prefix sets of ssePfxValid.
+const (
+	mNone = 1 << pNone
+	m66   = 1 << p66
+	mF3   = 1 << pF3
+	mF2   = 1 << pF2
+	mAll  = mNone | m66 | mF3 | mF2
+)
+
+// ssePfxValid is, for the 0F-map opcodes sse executes by name, the set of
+// mandatory prefixes with which the opcode is an instruction of the emulated
+// CPU; any other prefix is #UD. 0: the opcode has no entry (sse decides, as
+// for the 66-only integer opcodes of sseInt). The forms that operate on MMX
+// registers are not implemented and so not in a set: the unprefixed integer
+// opcodes, CVTPI2PS/PD, CVT(T)PS/PD2PI, MOVQ2DQ, MOVDQ2Q, MOVNTQ; nor are
+// AMD's MOVNTSS/MOVNTSD (F3/F2 0F 2B).
+var ssePfxValid = [256]uint8{
+	0x10: mAll, 0x11: mAll, // MOVUPS, MOVUPD, MOVSS, MOVSD
+	0x12: mAll,              // MOVLPS/MOVHLPS, MOVLPD, MOVSLDUP, MOVDDUP
+	0x13: mNone | m66,       // MOVLPS, MOVLPD
+	0x14: mNone | m66,       // UNPCKLPS, UNPCKLPD
+	0x15: mNone | m66,       // UNPCKHPS, UNPCKHPD
+	0x16: mNone | m66 | mF3, // MOVHPS/MOVLHPS, MOVHPD, MOVSHDUP
+	0x17: mNone | m66,       // MOVHPS, MOVHPD
+	0x28: mNone | m66,       // MOVAPS, MOVAPD
+	0x29: mNone | m66,
+	0x2A: mF3 | mF2,        // CVTSI2SS, CVTSI2SD
+	0x2B: mNone | m66,      // MOVNTPS, MOVNTPD
+	0x2C: mF3 | mF2,        // CVTTSS2SI, CVTTSD2SI
+	0x2D: mF3 | mF2,        // CVTSS2SI, CVTSD2SI
+	0x2E: mNone | m66,      // UCOMISS, UCOMISD
+	0x2F: mNone | m66,      // COMISS, COMISD
+	0x50: mNone | m66,      // MOVMSKPS, MOVMSKPD
+	0x51: mAll,             // SQRTPS, SQRTPD, SQRTSS, SQRTSD
+	0x52: mNone | mF3,      // RSQRTPS, RSQRTSS
+	0x53: mNone | mF3,      // RCPPS, RCPSS
+	0x54: mNone | m66,      // ANDPS, ANDPD
+	0x55: mNone | m66,      // ANDNPS, ANDNPD
+	0x56: mNone | m66,      // ORPS, ORPD
+	0x57: mNone | m66,      // XORPS, XORPD
+	0x58: mAll, 0x59: mAll, // ADD, MUL PS/PD/SS/SD
+	0x5A: mAll,                                     // CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS
+	0x5B: mNone | m66 | mF3,                        // CVTDQ2PS, CVTPS2DQ, CVTTPS2DQ
+	0x5C: mAll, 0x5D: mAll, 0x5E: mAll, 0x5F: mAll, // SUB, MIN, DIV, MAX PS/PD/SS/SD
+	0x6E: m66,                       // MOVD/MOVQ xmm, r/m
+	0x6F: m66 | mF3,                 // MOVDQA, MOVDQU
+	0x70: m66 | mF3 | mF2,           // PSHUFD, PSHUFHW, PSHUFLW
+	0x71: m66, 0x72: m66, 0x73: m66, // shifts by immediate
+	0x77: mNone,                                // EMMS
+	0x7C: m66 | mF2,                            // HADDPD, HADDPS
+	0x7D: m66 | mF2,                            // HSUBPD, HSUBPS
+	0x7E: m66 | mF3,                            // MOVD/MOVQ r/m, xmm; MOVQ xmm, xmm/m64
+	0x7F: m66 | mF3,                            // MOVDQA, MOVDQU
+	0xC2: mAll,                                 // CMPPS, CMPPD, CMPSS, CMPSD
+	0xC4: m66,                                  // PINSRW
+	0xC5: m66,                                  // PEXTRW
+	0xC6: mNone | m66,                          // SHUFPS, SHUFPD
+	0xD0: m66 | mF2,                            // ADDSUBPD, ADDSUBPS
+	0xD6: m66,                                  // MOVQ xmm/m64, xmm
+	0xDB: m66, 0xDF: m66, 0xEB: m66, 0xEF: m66, // PAND, PANDN, POR, PXOR
+	0xE6: m66 | mF3 | mF2, // CVTTPD2DQ, CVTDQ2PD, CVTPD2DQ
+	0xE7: m66,             // MOVNTDQ
+	0xF0: mF2,             // LDDQU
+}
+
 func (c *CPU) ssePfx() int {
 	switch c.rep {
 	case 0xF3:
@@ -259,8 +324,14 @@ func (c *CPU) sse(op uint8) {
 		return
 	}
 	pf := c.ssePfx()
+	if m := ssePfxValid[op]; m != 0 && m&(1<<pf) == 0 {
+		c.ud()
+	}
 	// opcodes with a GPR destination or immediate need special decode
 	switch op {
+	case 0x77: // EMMS has no ModRM byte: every x87 tag becomes empty
+		c.FPU.Valid = [8]bool{}
+		return
 	case 0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6:
 		c.decodeModRM(1)
 	default:
@@ -299,6 +370,9 @@ func (c *CPU) sse(op uint8) {
 	case 0x12:
 		switch pf {
 		case pNone, p66:
+			if !c.isMem && pf == p66 { // MOVLPD xmm, m64: memory only
+				c.ud()
+			}
 			s := c.src(8)
 			if !c.isMem && pf == pNone { // MOVHLPS
 				d.SetQ(0, c.X[c.rm].Q(1))
@@ -317,13 +391,17 @@ func (c *CPU) sse(op uint8) {
 			d.SetD(2, s.D(2))
 			d.SetD(3, s.D(2))
 		}
-	case 0x13:
-		if c.isMem {
-			c.mc.W64(c.Mem, c.ea, d.Q(0))
+	case 0x13: // MOVLPS/PD m64, xmm: memory only
+		if !c.isMem {
+			c.ud()
 		}
+		c.mc.W64(c.Mem, c.ea, d.Q(0))
 	case 0x16:
 		switch pf {
 		case pNone, p66:
+			if !c.isMem && pf == p66 { // MOVHPD xmm, m64: memory only
+				c.ud()
+			}
 			if !c.isMem && pf == pNone { // MOVLHPS
 				d.SetQ(1, c.X[c.rm].Q(0))
 			} else {
@@ -339,12 +417,11 @@ func (c *CPU) sse(op uint8) {
 		default:
 			c.ud()
 		}
-	case 0x17:
-		if c.isMem {
-			c.mc.W64(c.Mem, c.ea, d.Q(1))
-		} else {
-			c.X[c.rm].SetQ(0, d.Q(1))
+	case 0x17: // MOVHPS/PD m64, xmm: memory only
+		if !c.isMem {
+			c.ud()
 		}
+		c.mc.W64(c.Mem, c.ea, d.Q(1))
 	case 0x14, 0x15:
 		s := c.src(16)
 		a := *d
@@ -364,6 +441,9 @@ func (c *CPU) sse(op uint8) {
 	case 0x28:
 		*d = c.src(16)
 	case 0x29, 0x2B:
+		if op == 0x2B && !c.isMem { // MOVNTPS/PD: memory only
+			c.ud()
+		}
 		c.storeX(d, 16)
 	case 0x2A: // CVTSI2SS/SD
 		var v float64
@@ -418,6 +498,9 @@ func (c *CPU) sse(op uint8) {
 		}
 		c.fcomi(a, b)
 	case 0x50:
+		if c.isMem { // MOVMSKPS/PD take a register operand only
+			c.ud()
+		}
 		s := c.X[c.rm]
 		var m uint64
 		if pf == p66 {
@@ -565,11 +648,16 @@ func (c *CPU) sse(op uint8) {
 			v.SetQ(0, d.Q(0))
 			c.X[c.rm] = v
 		}
-	case 0xE7:
+	case 0xE7: // MOVNTDQ: memory only
+		if !c.isMem {
+			c.ud()
+		}
 		c.storeX(d, 16)
-	case 0xF0: // LDDQU
+	case 0xF0: // LDDQU: memory only
+		if !c.isMem {
+			c.ud()
+		}
 		*d = c.src(16)
-	case 0x77: // EMMS
 	case 0x7C, 0x7D: // HADD/HSUB
 		s := c.src(16)
 		a := *d
@@ -632,6 +720,9 @@ func (c *CPU) sse(op uint8) {
 		i := int(c.f8() & 7)
 		d.SetW(i, uint16(v))
 	case 0xC5: // PEXTRW r32, xmm
+		if c.isMem {
+			c.ud()
+		}
 		i := int(c.f8() & 7)
 		c.R[c.reg] = uint64(c.X[c.rm].W(i))
 	case 0xC6:
@@ -673,7 +764,7 @@ func (c *CPU) sse(op uint8) {
 		}
 		*d = r
 	case 0x71, 0x72, 0x73: // shift by immediate (dest is rm)
-		if pf != p66 {
+		if pf != p66 || c.isMem {
 			c.ud()
 		}
 		n := uint64(c.f8())
@@ -698,10 +789,14 @@ func (c *CPU) sse(op uint8) {
 		}
 	default:
 		if op >= 0x60 && op <= 0xFE {
-			if pf != p66 && op != 0xE6 {
+			if pf != p66 && op != 0xE6 || c.isMem && (op == 0xD7 || op == 0xF7) { // PMOVMSKB, MASKMOVDQU: register only
 				c.ud()
 			}
-			s := c.src(16)
+			n := 16
+			if op == 0xE6 && pf == pF3 { // CVTDQ2PD xmm, xmm/m64: two doublewords
+				n = 8
+			}
+			s := c.src(n)
 			a := *d
 			*d = c.sseInt(op, &a, &s)
 			return
@@ -994,7 +1089,10 @@ func (c *CPU) sse38() {
 			c.R[c.reg] = uint64(r)
 			return
 		}
-		// MOVBE
+		// MOVBE: memory only, and no F3
+		if !c.isMem || c.rep != 0 {
+			c.ud()
+		}
 		sz := c.osz
 		if op == 0xF0 {
 			v := c.rdMem(c.ea, sz)
@@ -1004,10 +1102,13 @@ func (c *CPU) sse38() {
 		}
 		return
 	}
-	if !c.p66 {
+	if c.ssePfx() != p66 { // F3/F2 make no instruction of these, with 66 or without
 		c.ud()
 	}
 	c.decodeModRM(0)
+	if op == 0x2A && !c.isMem { // MOVNTDQA: memory only
+		c.ud()
+	}
 	d := &c.X[c.reg]
 	a := *d
 	var s Vec
@@ -1267,7 +1368,7 @@ func bswap(v uint64, sz uint8) uint64 {
 
 func (c *CPU) sse3A() {
 	op := c.f8()
-	if !c.p66 {
+	if c.ssePfx() != p66 { // as sse38
 		c.ud()
 	}
 	c.decodeModRM(1)

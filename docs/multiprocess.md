@@ -70,6 +70,76 @@ object, so a parent waiting for it wakes up and the detector re-evaluates. A
 parent in `WaitForSingleObject(child, INFINITE)` is therefore never reported
 while the child runs.
 
+## Hang dump
+
+A diagnostic for a session that seems stuck (`internal/win/hangdump.go`).
+A dump is written, and the run continues, when
+
+- the host winemu process gets `SIGQUIT` (`kill -QUIT <pid>`, Ctrl-\) or, on
+  macOS, `SIGINFO` (Ctrl-T). This replaces the Go runtime's own SIGQUIT
+  behaviour (goroutine dump and exit); the goroutine stacks are part of the
+  dump instead. A guest that switched the terminal to raw input may keep the
+  keys from raising the signals; `kill` always works;
+- `WINEMU_HANGDUMP=<seconds>` is set (fractions allowed) and no guest thread
+  of any process made progress for that long. Progress is instructions
+  executed or API calls made, sampled every quarter of the timeout (at most
+  once a second); a process appearing or exiting counts too. One dump is
+  written per stall; the detector re-arms when progress resumes. A guest
+  that legitimately sits in one long wait (an idle server in an INFINITE
+  wait, a prompt waiting for input) is "stalled" by this definition, so pick
+  a timeout longer than its longest expected wait.
+
+The dump goes to stderr, or is appended to the file `WINEMU_HANGDUMP_FILE`
+names. It contains:
+
+- per guest process: pid, parent pid, image path, thread counts, whether
+  termination was requested and whether every thread waits without a timeout
+  (the deadlock detector's "blocked forever");
+- per thread: tid, state, RIP with module+offset (the API name when it is in
+  an emulated DLL), RSP, instruction count, what it waits for, a stack scan
+  and its last 8 API calls. States: `runnable (guest code)`, `runnable, at
+  the call of <dll>!<api>`, `blocked in <dll>!<api>` (with the remaining
+  timeout or `no timeout`, and `waits for host I/O` for sockets and name
+  lookups), `sleeping in ...Sleep`, `suspended (count n)`, `parked` (a guest
+  callback of an API call has returned), `exited (code)`. A dump is taken
+  with the process stopped between two time slices, so no thread is shown
+  mid-instruction: `runnable` threads are the ones executing guest code;
+- wait objects: for `WaitForSingleObject`/`WaitForMultipleObjects` and
+  relatives every handle with its object - kind, name, state and, for a
+  mutex, the owning tid/pid and recursion count (`owner exited (abandoned)`
+  where that is so); for `EnterCriticalSection` the section address with its
+  owning tid and recursion count; for SRW locks, condition variables and
+  `WaitOnAddress` the address (and lock state). Other blocking calls show the
+  object of their first argument (file, pipe, socket, completion port, ...).
+  A blocked call is re-executed when its wait ends, so its arguments are
+  still in the thread's registers and stack: that is where they are read
+  from, nothing is recorded when a wait starts;
+- `waited objects`: every object some thread waits on, once, with its owner
+  and all its waiters across processes - the place to look for a cycle;
+- the stack scan lists stack slots (up to 16, from the first 512 qwords above
+  RSP) whose value points into a loaded module, as module+offset. These are
+  return-address candidates, not an unwound call stack: stale slots and
+  pointers to module data show up too;
+- `goroutines (host)`: the stacks of all goroutines of the host process
+  (`runtime.Stack`), for hangs that are host-side (a host lock, a host call
+  that does not return).
+
+How it stays safe and cheap: a process's private state is read only while the
+dumper holds that process's run lock, the same handshake a cross-process API
+uses ("Hooks for WS-E1"), so the process is stopped at a scheduler boundary
+(or idle) and nothing is read racily; kernel objects are read under the
+kernel lock. Unlike a cross-process API the dumper gives up after 1 s per
+process: a process whose goroutine never reaches a boundary (it is inside one
+API call or host call that does not return) is reported as `busy`, and its
+goroutine's stack in the host part shows where it is. If a host lock is never
+released the guest part is abandoned after 15 s and the dump says
+`INCOMPLETE`, still followed by the goroutines. A process that was not
+started yet (being created, or `CREATE_SUSPENDED`) is listed without detail.
+Nothing runs until a dump or a progress sample is taken; the only standing
+cost is the ring of last API calls, two plain stores into the `Thread` per
+API call (`Emu.hyper`). A progress sample (only with `WINEMU_HANGDUMP`) stops
+each process for the time it takes to add up its threads' counters.
+
 ## Shared memory and atomics
 
 `mem.Section` is shareable backing store (lazily materialised 64 KiB chunks,
@@ -81,7 +151,10 @@ private chunk table, so every access to them falls to the slow path, where
 arm64): aligned scalars use 32/64-bit atomic loads/stores, sub-word stores use a
 CAS loop on the containing word, bulk copies go word by word. The private fast
 path is untouched (same instructions as before), so processes without shared
-memory pay nothing.
+memory pay nothing. Under the `jit` engine, naturally aligned 1/2/4/8-byte
+plain accesses to shared chunks also run in native code with `LDAR*`/`STLR*`
+(the instructions Go's `sync/atomic` loads and stores compile to on arm64;
+docs/jit.md "Shared memory"); everything else still goes through Go.
 
 `LOCK`-prefixed instructions: `CPU.Run` picks, per slice, the normal step
 loop (no shared mapping: unchanged hot path) or `stepShared`, in which a

@@ -1,4 +1,4 @@
-winemu
+/winemu
 dist/
 *.pdb
 
@@ -6,3 +6,4 @@ plan.md
 plan-*.md
 
 testdata/bin/
+default.pgo

@@ -17,6 +17,8 @@ type decoder struct {
 	osz   uint8
 	p66   bool
 	rep   uint8
+	lock  bool // LOCK prefix seen
+	lockd bool // the decoded form takes LOCK (block_ops_int.go locked forms)
 }
 
 func (d *decoder) u8() uint8 {
@@ -213,12 +215,16 @@ prefix:
 	}
 	o.sz = d.osz
 	known := false
-	if !ad32 && !lock {
+	d.lock, d.lockd = lock, false
+	if !ad32 {
 		if opc == 0x0F {
 			known, end = d.op0F(&o)
 		} else {
 			known, end = d.op1(&o, opc)
 		}
+	}
+	if lock && !d.lockd {
+		known = false
 	}
 	if !known {
 		o = op{fn: opFallback, ip: start, next: start + 1, ext: true}

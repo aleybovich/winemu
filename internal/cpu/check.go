@@ -150,6 +150,11 @@ func journalBytes(m *mem.Memory, j []mem.JournalEntry) map[uint64]byte {
 
 // checkBlock runs up to max ops of b under the checker.
 func (c *CPU) checkBlock(b *block, max int) int {
+	if x := blockExecutor; x != nil && c.Engine == EngineCheckJIT {
+		if n, ok := c.checkBlockJIT(x, b, max); ok {
+			return n
+		}
+	}
 	if b.n > max {
 		return c.refSteps(max)
 	}

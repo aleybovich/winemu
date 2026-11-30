@@ -467,8 +467,8 @@ func init() {
 		}
 		return t
 	}
-	reg(u, "_time64", timeFn)
-	reg(dMsvc, "time", timeFn)
+	reg(u, "_time64", kuserAfter(timeFn))
+	reg(dMsvc, "time", kuserAfter(timeFn))
 	reg(u, "_time32", func(e *Emu) uint64 {
 		t := uint64(uint32(time.Now().Unix()))
 		if e.Arg(0) != 0 {
@@ -476,7 +476,7 @@ func init() {
 		}
 		return t
 	})
-	reg(u, "clock", func(e *Emu) uint64 { return uint64(uint32(time.Since(e.started).Milliseconds())) })
+	reg(u, "clock", kuserAfter(func(e *Emu) uint64 { return uint64(uint32(time.Since(e.started).Milliseconds())) }))
 	reg(u, "_difftime64", func(e *Emu) uint64 { return e.RetF(float64(int64(e.Arg(0)) - int64(e.Arg(1)))) })
 	reg(u, "_difftime32", func(e *Emu) uint64 { return e.RetF(float64(int32(e.Arg(0)) - int32(e.Arg(1)))) })
 	reg(dMsvc, "difftime", func(e *Emu) uint64 { return e.RetF(float64(int64(e.Arg(0)) - int64(e.Arg(1)))) })
@@ -632,9 +632,9 @@ func init() {
 		e.Mem.W16(a+12, 0)
 		return 0
 	}
-	reg(u, "_ftime64", ftime)
-	reg(u, "_ftime64_s", ftime)
-	reg(u, "_ftime", ftime)
+	reg(u, "_ftime64", kuserAfter(ftime))
+	reg(u, "_ftime64_s", kuserAfter(ftime))
+	reg(u, "_ftime", kuserAfter(ftime))
 	reg(u, "_ftime32", func(e *Emu) uint64 {
 		now := time.Now()
 		a := e.Arg(0)
@@ -651,8 +651,8 @@ func init() {
 		e.Mem.W32(e.Arg(0)+8, uint32(now.Nanosecond()))
 		return 1
 	}
-	reg(u, "_timespec64_get", tsGet)
-	reg(u, "timespec_get", tsGet)
+	reg(u, "_timespec64_get", kuserAfter(tsGet))
+	reg(u, "timespec_get", kuserAfter(tsGet))
 	reg(u, "_timespec32_get", func(e *Emu) uint64 {
 		now := time.Now()
 		e.Mem.W32(e.Arg(0), uint32(now.Unix()))

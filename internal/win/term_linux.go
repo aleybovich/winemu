@@ -13,15 +13,14 @@ const (
 	ioctlSetTermios = syscall.TCSETS
 )
 
-func fdSetAdd(s *syscall.FdSet, fd int) { s.Bits[fd/64] |= 1 << (uint(fd) % 64) }
-
 func inputReady(f *os.File) bool {
 	fd := int(f.Fd())
-	var s syscall.FdSet
-	fdSetAdd(&s, fd)
-	tv := syscall.Timeval{}
-	n, err := syscall.Select(fd+1, &s, nil, nil, &tv)
-	return err == nil && n > 0
+	s := newFdSet(fd)
+	s.set(fd)
+	if err := hostSelect(fd+1, s, nil, nil, &syscall.Timeval{}); err != nil {
+		return false
+	}
+	return s.isSet(fd)
 }
 
 func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) error {

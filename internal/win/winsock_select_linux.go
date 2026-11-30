@@ -1,24 +1,24 @@
 package win
 
-import "syscall"
+import (
+	"syscall"
+	"unsafe"
+)
 
-const fdSetWordBits = 64
+// word of a host fd_set (see fdSet)
+type fdWord = int64
 
-func sockFdSet(s *syscall.FdSet, fd int) { s.Bits[fd/fdSetWordBits] |= 1 << (uint(fd) % fdSetWordBits) }
-func sockFdIsSet(s *syscall.FdSet, fd int) bool {
-	return s.Bits[fd/fdSetWordBits]&(1<<(uint(fd)%fdSetWordBits)) != 0
-}
+const fdWordBits = 64
 
-func hostSelect(n int, r, w, x *syscall.FdSet) error {
-	_, err := syscall.Select(n, r, w, x, &syscall.Timeval{})
+// hostSelect is select(2) on sets of any size (nil: none); a nil timeout
+// blocks until a descriptor is ready. The kernel accepts nfds above
+// FD_SETSIZE and touches only the words below nfds; an fdSet is never
+// smaller than syscall.FdSet, so the pointer conversions are valid.
+func hostSelect(n int, r, w, x fdSet, timeout *syscall.Timeval) error {
+	p := func(s fdSet) *syscall.FdSet { return (*syscall.FdSet)(unsafe.Pointer(unsafe.SliceData(s))) }
+	_, err := syscall.Select(n, p(r), p(w), p(x), timeout)
 	return err
 }
 
 // host TCP keepalive idle/interval options (seconds)
 const hostTCPKeepIdle, hostTCPKeepIntvl = syscall.TCP_KEEPIDLE, syscall.TCP_KEEPINTVL
-
-// hostSelectWait is select without timeout (blocks until an fd is ready).
-func hostSelectWait(n int, r, w *syscall.FdSet) error {
-	_, err := syscall.Select(n, r, w, nil, nil)
-	return err
-}

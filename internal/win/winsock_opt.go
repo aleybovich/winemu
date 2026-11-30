@@ -102,6 +102,13 @@ func init() {
 			case wsSoExclusiveAddr:
 				s.exclusive = v != 0
 				return 0
+			case wsSoReuseAddr:
+				if s.typ == wsSockStream {
+					// the host option is owned by bind (always on there);
+					// the guest sees the value it set
+					s.reuseAddr = v != 0
+					return 0
+				}
 			case wsSoSndTimeo:
 				s.sndTimeo = v
 				return 0
@@ -154,6 +161,10 @@ func init() {
 			switch name {
 			case wsSoExclusiveAddr:
 				return out(uint32(b2u(s.exclusive)))
+			case wsSoReuseAddr:
+				if s.typ == wsSockStream {
+					return out(uint32(b2u(s.reuseAddr)))
+				}
 			case wsSoSndTimeo:
 				return out(s.sndTimeo)
 			case wsSoRcvTimeo:

@@ -159,6 +159,9 @@ func (p *Process) exit(code uint32) {
 		k.live--
 	}
 	delete(k.procs, p.pid)
+	if j := p.xp.job; j != nil {
+		j.dropExitedLocked(p)
+	}
 	k.mu.Unlock()
 	close(p.done)
 	k.notify()

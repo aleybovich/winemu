@@ -30,6 +30,7 @@ type Module struct {
 	// builtin
 	table  *apiTable
 	apiset bool
+	bodies []guestBody // guest-code bodies of exports (guestcrt.go)
 
 	// TLS
 	tlsIndex    int
@@ -53,6 +54,7 @@ type Module struct {
 
 type apiDef struct {
 	fn       Fn
+	body     *guestBlob // guest-code version of fn (guestcrt.go), or nil
 	dataSize int
 	dataInit func(e *Emu, addr uint64)
 }
@@ -243,7 +245,8 @@ func (e *Emu) makeBuiltin(name string, t *apiTable, apiset bool) *Module {
 	if t != nil {
 		names = sortedKeys(t.funcs)
 	}
-	// layout: headers page, export dir, thunks, data
+	// layout: headers page, export dir, thunks, data; the last page of the
+	// mapping holds the guest-code bodies (guestcrt.go)
 	exportSize := 40 + 4*len(names)*3 + 64
 	for _, n := range names {
 		exportSize += len(n) + 1
@@ -309,6 +312,11 @@ func (e *Emu) makeBuiltin(name string, t *apiTable, apiset bool) *Module {
 	ti := 0
 	doff := dataOff
 	funcAddr := map[string]uint64{}
+	guest := e.guestCRTEnabled()
+	// Bodies go into the last page of the mapping (its size is rounded up
+	// to 64 KiB and ends at least a page behind the data): a page without
+	// data exports, so no store to one ever hits a page of decoded code.
+	boff := m.Size - 0x1000
 	for _, n := range names {
 		d := t.funcs[n]
 		if d.fn != nil {
@@ -316,11 +324,22 @@ func (e *Emu) makeBuiltin(name string, t *apiTable, apiset bool) *Module {
 			e.writeThunk(a, e.addHLE(strings.TrimSuffix(name, ".dll"), n, d.fn))
 			funcAddr[n] = a
 			ti++
+			if bl := uint64(len(d.bodyCode())); guest && bl != 0 && boff+bl <= m.Size {
+				// the export is the body; the thunk stays as its fallback
+				e.placeGuestBody(base+boff, d.body, a)
+				m.bodies = append(m.bodies, guestBody{name: n, addr: base + boff, size: bl, thunk: a})
+				funcAddr[n] = base + boff
+				boff += (bl + 15) &^ 15
+			}
 		} else {
 			a := base + doff
 			doff += uint64((d.dataSize + 15) &^ 15)
 			funcAddr[n] = a
 		}
+	}
+	if len(m.bodies) != 0 { // the image and its section reach to the bodies
+		e.Mem.W32(base+0x98+56, uint32(m.Size))
+		e.Mem.W32(base+0x98+240+8, uint32(m.Size-0x1000))
 	}
 	// export directory
 	ed := base + 0x1000

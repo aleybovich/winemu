@@ -8,6 +8,8 @@ package win
 // are stored and reported; none but the kill/breakaway flags are enforced.
 // State is guarded by Kernel.mu.
 
+import "slices"
+
 const (
 	jobLimitBreakawayOK       = 0x800
 	jobLimitSilentBreakawayOK = 0x1000
@@ -29,10 +31,11 @@ const (
 
 type jobObj struct {
 	kname
-	limits  [144]byte // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (basic limits = first 64 bytes)
-	ui      uint32    // JOBOBJECT_BASIC_UI_RESTRICTIONS
-	procs   []*Process
-	ended   int // members terminated by TerminateJobObject / kill-on-close
+	limits  [144]byte  // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (basic limits = first 64 bytes)
+	ui      uint32     // JOBOBJECT_BASIC_UI_RESTRICTIONS
+	procs   []*Process // live members (an exiting member leaves: dropExitedLocked)
+	total   int        // members ever assigned (TotalProcesses)
+	ended   int        // members terminated by TerminateJobObject / kill-on-close
 	closing bool
 }
 
@@ -81,6 +84,13 @@ func (j *jobObj) liveLocked() []*Process {
 func (j *jobObj) addLocked(p *Process) {
 	p.xp.job = j
 	j.procs = append(j.procs, p)
+	j.total++
+}
+
+// dropExitedLocked removes the exited member p (Kernel.mu held), so that the
+// job does not keep p's emulator and address space reachable.
+func (j *jobObj) dropExitedLocked(p *Process) {
+	j.procs = slices.DeleteFunc(j.procs, func(q *Process) bool { return q == p })
 }
 
 // childJob returns the job a new child of e joins (nil: none), or a Win32
@@ -269,9 +279,9 @@ func init() {
 		case jobBasicAccounting:
 			out = make([]byte, 48)
 			live := len(j.liveLocked())
-			put32(out[36:], uint32(len(j.procs))) // TotalProcesses
-			put32(out[40:], uint32(live))         // ActiveProcesses
-			put32(out[44:], uint32(j.ended))      // TotalTerminatedProcesses
+			put32(out[36:], uint32(j.total)) // TotalProcesses
+			put32(out[40:], uint32(live))    // ActiveProcesses
+			put32(out[44:], uint32(j.ended)) // TotalTerminatedProcesses
 		case jobBasicLimit:
 			out = append([]byte(nil), j.limits[:64]...)
 		case jobExtendedLimit:

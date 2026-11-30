@@ -148,7 +148,13 @@ func (e *Emu) runProcess() (code int, err error) {
 	defer e.unlockRun() // after endProcess: other processes may touch this one only once it is gone
 	e.proc.markStarted()
 	root := e.proc.parent == 0
-	defer func() { e.endProcess(uint32(code)) }()
+	ms := memStatsRegister(e)
+	defer func() {
+		e.endProcess(uint32(code))
+		if ms != nil {
+			ms.exited.Store(true)
+		}
+	}()
 	defer func() {
 		if r := recover(); r != nil {
 			switch v := r.(type) {
@@ -197,6 +203,16 @@ func (e *Emu) endProcess(code uint32) {
 	}
 	e.unmapAllViews()
 	e.handles.closeAll()
+	cpu.ReleaseCode(e.Mem) // the JIT's code cache of this address space (docs/jit.md)
+	// An exited process is its identity and exit status: the guest memory
+	// goes now, not when the last handle of the process or of one of its
+	// threads is closed.
+	e.Mem.Release()
+	for _, t := range e.threads {
+		if t.CPU != nil {
+			t.CPU.DropMemCache()
+		}
+	}
 	e.proc.exit(code)
 }
 
@@ -541,15 +557,66 @@ func (e *Emu) initKUSER() {
 		m.W8(k+0x274+uint64(f), 1)
 	}
 	m.W32(k+0x3C0, 4)
-	e.updateKUSER()
+	e.refreshKUSER()
 }
 
+// kuserInterval: updateKUSER (every API call) leaves the time fields alone
+// when they were written less than this long ago; real Windows updates them
+// once per clock interrupt (1-15.6 ms).
+const kuserInterval = 50 * time.Microsecond
+
+// kuserTick is the cadence clock of updateKUSER: a raw counter read where
+// the host has a cheap one (kuserclock_*.go). kuserTickInterval is
+// kuserInterval in its ticks; 0 selects the monotonic clock instead, and
+// e.kuserAt then holds the time since e.started rather than a tick.
+var kuserTick, kuserTickInterval = kuserTickInit(kuserClock())
+
+func kuserTickInit(tick func() uint64, hz uint64) (func() uint64, uint64) {
+	if tick == nil || hz < 1e6 || hz > 1e10 {
+		return nil, 0
+	}
+	return tick, hz * uint64(kuserInterval) / uint64(time.Second)
+}
+
+// updateKUSER keeps the KUSER_SHARED_DATA time fields fresh for guest code
+// that reads them from memory. It runs on every API call, so it costs one
+// counter (or monotonic clock) read unless kuserInterval has passed since
+// the last write. The tick difference is unsigned: a counter that stepped
+// backwards refreshes.
 func (e *Emu) updateKUSER() {
+	if kuserTickInterval != 0 {
+		if kuserTick()-uint64(e.kuserAt) < kuserTickInterval {
+			return
+		}
+	} else if time.Since(e.started)-e.kuserAt < kuserInterval {
+		return
+	}
+	e.refreshKUSER()
+}
+
+// kuserAfter wraps a time-reporting API: the KUSER time fields are written
+// after it ran, so guest code reading them afterwards never sees a time
+// older than the API returned.
+func kuserAfter(f func(*Emu) uint64) func(*Emu) uint64 {
+	return func(e *Emu) uint64 {
+		r := f(e)
+		e.refreshKUSER()
+		return r
+	}
+}
+
+// refreshKUSER writes the current time into the KUSER_SHARED_DATA fields.
+func (e *Emu) refreshKUSER() {
 	m := e.Mem
 	k := uint64(kuserBase)
-	now := time.Now() // one clock read per call: this runs on every API call
+	now := time.Now()
 	ft := unixToFiletime(now)
 	el := now.Sub(e.started)
+	if kuserTickInterval != 0 {
+		e.kuserAt = time.Duration(kuserTick())
+	} else {
+		e.kuserAt = el
+	}
 	it := uint64(el/100) + 10000000
 	m.W32(k+0x0C, uint32(it>>32))
 	m.W32(k+0x08, uint32(it))

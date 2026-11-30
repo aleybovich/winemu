@@ -106,29 +106,31 @@ func (p *netPoller) fire() {
 
 // wait selects on set until an fd is ready (fire) or the pipe interrupts.
 func (p *netPoller) wait(set []pollFd) {
-	var r, w syscall.FdSet
-	limit := len(r.Bits) * fdSetWordBits
 	hi := p.wakeR
-	sockFdSet(&r, p.wakeR)
 	for _, x := range set {
-		if x.fd < 0 || x.fd >= limit {
+		if x.fd < 0 {
 			p.fire() // select cannot watch it: let pollNet look now
 			return
 		}
-		if x.write {
-			sockFdSet(&w, x.fd)
-		} else {
-			sockFdSet(&r, x.fd)
-		}
 		hi = max(hi, x.fd)
 	}
+	r, w := newFdSet(hi), newFdSet(hi)
 	for {
-		rr, ww := r, w
-		err := hostSelectWait(hi+1, &rr, &ww)
+		clear(r)
+		clear(w)
+		r.set(p.wakeR)
+		for _, x := range set {
+			if x.write {
+				w.set(x.fd)
+			} else {
+				r.set(x.fd)
+			}
+		}
+		err := hostSelect(hi+1, r, w, nil, nil)
 		if err == syscall.EINTR {
 			continue
 		}
-		if err == nil && sockFdIsSet(&rr, p.wakeR) {
+		if err == nil && r.isSet(p.wakeR) {
 			var b [16]byte
 			_, _ = syscall.Read(p.wakeR, b[:]) // drain; best effort
 			return

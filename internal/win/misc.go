@@ -364,7 +364,7 @@ func init() {
 		return uint64(len(e.CStr(e.Arg(0))))
 	})
 	reg("powrprof.dll", "CallNtPowerInformation", func(e *Emu) uint64 { return 0xC0000002 })
-	reg("winmm.dll", "timeGetTime", func(e *Emu) uint64 { return uint64(uint32(e.tickMs())) })
+	reg("winmm.dll", "timeGetTime", kuserAfter(func(e *Emu) uint64 { return uint64(uint32(e.tickMs())) }))
 	reg("winmm.dll", "timeBeginPeriod", retZero)
 	reg("winmm.dll", "timeEndPeriod", retZero)
 	reg("winmm.dll", "PlaySoundW", retZero)
@@ -495,7 +495,7 @@ func init() {
 		}
 		return 1
 	})
-	reg(n, "NtGetTickCount", func(e *Emu) uint64 { return uint64(uint32(e.tickMs())) })
+	reg(n, "NtGetTickCount", kuserAfter(func(e *Emu) uint64 { return uint64(uint32(e.tickMs())) }))
 	reg(n, "RtlGetCurrentProcessorNumber", retZero)
 	reg(n, "RtlRandomEx", func(e *Emu) uint64 {
 		v := uint32(randomBytes(4)[0]) | uint32(randomBytes(4)[1])<<8 | uint32(randomBytes(4)[2])<<16

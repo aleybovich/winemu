@@ -46,6 +46,7 @@ func (m *Memory) setW1(a uint64, c *chunk) {
 		}
 		t = new([l2Size]*chunk)
 		m.w1[hi] = t
+		m.l2s.Add(1)
 	}
 	i := (a >> 16) & (l2Size - 1)
 	if old := t[i]; old != nil && old != c {

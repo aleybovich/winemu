@@ -486,9 +486,9 @@ func init() {
 		return e.handles.add(&threadObj{t: t})
 	})
 	reg(k, "SwitchToThread", func(e *Emu) uint64 { e.yield(); return 1 })
-	reg(k, "Sleep", func(e *Emu) uint64 { return e.sleep(e.Arg32(0)) })
-	reg(k, "SleepEx", func(e *Emu) uint64 { return e.alertWait(e.Arg32(1) != 0, func() uint64 { return e.sleep(e.Arg32(0)) }) })
-	reg(dNt, "NtDelayExecution", func(e *Emu) uint64 {
+	reg(k, "Sleep", kuserAfter(func(e *Emu) uint64 { return e.sleep(e.Arg32(0)) }))
+	reg(k, "SleepEx", kuserAfter(func(e *Emu) uint64 { return e.alertWait(e.Arg32(1) != 0, func() uint64 { return e.sleep(e.Arg32(0)) }) }))
+	reg(dNt, "NtDelayExecution", kuserAfter(func(e *Emu) uint64 {
 		iv := int64(e.Mem.R64(e.Arg(1)))
 		ms := uint32(0)
 		if iv < 0 {
@@ -496,7 +496,7 @@ func init() {
 		}
 		e.sleep(ms)
 		return 0
-	})
+	}))
 	reg(dNt, "NtYieldExecution", func(e *Emu) uint64 { e.yield(); return 0 })
 	reg(k, "SetThreadPriority", retTrue)
 	reg(k, "GetThreadPriority", retZero)
@@ -977,6 +977,7 @@ func init() {
 		e.SetLastError(0)
 		return e.Mem.R64(e.tlsSlotAddr(e.Cur, i))
 	})
+	regGuest(k, "TlsGetValue", &guestTlsGetValue)
 	reg(k, "TlsGetValue2", func(e *Emu) uint64 { return e.Mem.R64(e.tlsSlotAddr(e.Cur, e.Arg32(0))) })
 	reg(k, "TlsSetValue", func(e *Emu) uint64 {
 		i := e.Arg32(0)

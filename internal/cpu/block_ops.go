@@ -6,35 +6,35 @@ package cpu
 func (c *CPU) getR(r, sh, sz uint8) uint64 {
 	switch sz {
 	case 8:
-		return c.R[r]
+		return c.R[r&15]
 	case 4:
-		return c.R[r] & 0xFFFFFFFF
+		return c.R[r&15] & 0xFFFFFFFF
 	case 2:
-		return c.R[r] & 0xFFFF
+		return c.R[r&15] & 0xFFFF
 	}
-	return (c.R[r] >> sh) & 0xFF
+	return (c.R[r&15] >> sh) & 0xFF
 }
 
 func (c *CPU) setR(r, sh, sz uint8, v uint64) {
 	switch sz {
 	case 8:
-		c.R[r] = v
+		c.R[r&15] = v
 	case 4:
-		c.R[r] = v & 0xFFFFFFFF
+		c.R[r&15] = v & 0xFFFFFFFF
 	case 2:
-		c.R[r] = c.R[r]&^0xFFFF | v&0xFFFF
+		c.R[r&15] = c.R[r&15]&^0xFFFF | v&0xFFFF
 	default:
-		c.R[r] = c.R[r]&^(0xFF<<sh) | (v&0xFF)<<sh
+		c.R[r&15] = c.R[r&15]&^(0xFF<<sh) | (v&0xFF)<<sh
 	}
 }
 
 func (c *CPU) leaEA(o *op) uint64 {
 	a := o.disp
 	if o.base != noReg {
-		a += c.R[o.base]
+		a += c.R[o.base&15]
 	}
 	if o.idx != noReg {
-		a += c.R[o.idx] << o.scale
+		a += c.R[o.idx&15] << o.scale
 	}
 	return a
 }
@@ -62,7 +62,9 @@ func (c *CPU) stored(o *op) bool {
 
 func (c *CPU) push64(v uint64) {
 	sp := c.R[RSP] - 8
-	c.mc.W64(c.Mem, sp, v)
+	if !c.mc.Put64(sp, v) {
+		c.mc.W64(c.Mem, sp, v)
+	}
 	c.R[RSP] = sp
 }
 
@@ -71,6 +73,7 @@ func opFallback(c *CPU, o *op) bool {
 	c.flags()
 	c.RIP = o.ip
 	c.refStep()
+	c.mc.Sync(c.Mem)
 	return true
 }
 
@@ -82,6 +85,7 @@ func opHyper(c *CPU, o *op) bool {
 	c.RIP = o.next
 	shared := c.sharedSlice
 	c.Hyper(c, uint32(o.imm))
+	c.mc.Sync(c.Mem)       // API code may have unmapped or decommitted memory
 	c.sharedSlice = shared // a nested Run may have changed it
 	return true
 }
@@ -158,14 +162,14 @@ func opTestMI(c *CPU, o *op) bool {
 }
 
 func opNotR(c *CPU, o *op) bool {
-	c.setR(o.rm, o.rmSh, o.sz, ^c.getR(o.rm, o.rmSh, o.sz)&sizeMask[o.sz])
+	c.setR(o.rm, o.rmSh, o.sz, ^c.getR(o.rm, o.rmSh, o.sz)&sizeMask[o.sz&15])
 	return false
 }
 
 func opNotM(c *CPU, o *op) bool {
 	c.IP0 = o.ip
 	a := c.opEA(o)
-	c.wrMem(a, o.sz, ^c.rdMem(a, o.sz)&sizeMask[o.sz])
+	c.wrMem(a, o.sz, ^c.rdMem(a, o.sz)&sizeMask[o.sz&15])
 	return c.stored(o)
 }
 

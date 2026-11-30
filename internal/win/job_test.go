@@ -165,3 +165,32 @@ func TestJobChildJoins(t *testing.T) {
 		}
 	}
 }
+
+// A member leaves its job when it exits: the job must not keep the exited
+// process (its emulator and address space) reachable, and the accounting
+// still counts it.
+func TestJobDropsExitedMember(t *testing.T) {
+	h := newTestEmu(t)
+	b := sibling(t, h)
+	hb := procHandle(h, b)
+	j := h.call(dK32, "CreateJobObjectW", 0, 0)
+	if h.call(dK32, "AssignProcessToJobObject", j, hb) != 1 {
+		t.Fatalf("assign: err %d", h.lastError())
+	}
+	job := h.E.handles.get(j).(*jobObj)
+	b.E.proc.exit(3)
+	h.E.k.mu.Lock()
+	n := len(job.procs)
+	h.E.k.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("job keeps %d exited members", n)
+	}
+	acc := h.alloc(48)
+	if h.call(dK32, "QueryInformationJobObject", j, jobBasicAccounting, acc, 48, 0) != 1 || h.r32(acc+36) != 1 || h.r32(acc+40) != 0 {
+		t.Fatalf("total %d active %d", h.r32(acc+36), h.r32(acc+40))
+	}
+	in := h.alloc(4)
+	if h.call(dK32, "IsProcessInJob", hb, j, in) != 1 || h.r32(in) != 1 {
+		t.Fatal("an exited member is still reported in its job")
+	}
+}

@@ -284,8 +284,16 @@ type fileObj struct {
 	pipe     *pipeBuf
 	pipeW    bool
 	nul      bool
+	reg      bool // f is a regular host file (hostRegular at open): direct guest-memory I/O
 	dirEnts  []os.FileInfo
 	dirPos   int
+
+	// fdc (non-nil for regular files opened by createFile) receives f on the
+	// last close for reuse by an identical later open (fdcache.go).
+	fdc      *fdCache
+	fdcHost  string
+	fdcFlags int
+	openSt   os.FileInfo
 }
 
 const (
@@ -318,8 +326,13 @@ func (f *fileObj) unref() {
 		f.pipe.closeEnd(f.pipeW)
 	}
 	if f.f != nil && f.console == 0 {
+		if f.fdc != nil && !f.delClose {
+			f.fdc.park(f.f, f.fdcHost, f.fdcFlags, f.openSt)
+			return
+		}
 		f.f.Close()
 		if f.delClose {
+			hostFdc.forget(f.host)
 			os.Remove(f.host)
 		}
 	}

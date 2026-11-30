@@ -290,6 +290,8 @@ func init() {
 	// ---- errors ----
 	reg(k, "GetLastError", func(e *Emu) uint64 { return uint64(e.LastError()) })
 	reg(k, "SetLastError", func(e *Emu) uint64 { e.SetLastError(e.Arg32(0)); return 0 })
+	regGuest(k, "GetLastError", &guestGetLastError)
+	regGuest(k, "SetLastError", &guestSetLastError)
 	reg(k, "RestoreLastError", func(e *Emu) uint64 { e.SetLastError(e.Arg32(0)); return 0 })
 	reg(k, "SetErrorMode", func(e *Emu) uint64 { return 0 })
 	reg(k, "GetErrorMode", func(e *Emu) uint64 { return 0 })
@@ -570,44 +572,44 @@ func init() {
 	regAW(k, "GetSystemWow64Directory", func(e *Emu, w bool) uint64 { return e.fail(errCallNotImpl) })
 
 	// ---- time ----
-	reg(k, "GetTickCount", func(e *Emu) uint64 { return uint64(uint32(e.tickMs())) })
-	reg(k, "GetTickCount64", func(e *Emu) uint64 { return e.tickMs() })
-	reg(k, "QueryPerformanceCounter", func(e *Emu) uint64 {
+	reg(k, "GetTickCount", kuserAfter(func(e *Emu) uint64 { return uint64(uint32(e.tickMs())) }))
+	reg(k, "GetTickCount64", kuserAfter(func(e *Emu) uint64 { return e.tickMs() }))
+	reg(k, "QueryPerformanceCounter", kuserAfter(func(e *Emu) uint64 {
 		e.Mem.W64(e.Arg(0), uint64(time.Since(e.started).Nanoseconds()/100)+1000000)
 		return 1
-	})
+	}))
 	reg(k, "QueryPerformanceFrequency", func(e *Emu) uint64 { e.Mem.W64(e.Arg(0), 10000000); return 1 })
-	reg(dNt, "RtlQueryPerformanceCounter", func(e *Emu) uint64 {
+	reg(dNt, "RtlQueryPerformanceCounter", kuserAfter(func(e *Emu) uint64 {
 		e.Mem.W64(e.Arg(0), uint64(time.Since(e.started).Nanoseconds()/100)+1000000)
 		return 1
-	})
+	}))
 	reg(dNt, "RtlQueryPerformanceFrequency", func(e *Emu) uint64 { e.Mem.W64(e.Arg(0), 10000000); return 1 })
-	reg(dNt, "NtQueryPerformanceCounter", func(e *Emu) uint64 {
+	reg(dNt, "NtQueryPerformanceCounter", kuserAfter(func(e *Emu) uint64 {
 		e.Mem.W64(e.Arg(0), uint64(time.Since(e.started).Nanoseconds()/100)+1000000)
 		if e.Arg(1) != 0 {
 			e.Mem.W64(e.Arg(1), 10000000)
 		}
 		return 0
-	})
-	reg(k, "QueryUnbiasedInterruptTime", func(e *Emu) uint64 {
+	}))
+	reg(k, "QueryUnbiasedInterruptTime", kuserAfter(func(e *Emu) uint64 {
 		e.Mem.W64(e.Arg(0), uint64(time.Since(e.started).Nanoseconds()/100))
 		return 1
-	})
-	reg(k, "QueryInterruptTime", func(e *Emu) uint64 {
+	}))
+	reg(k, "QueryInterruptTime", kuserAfter(func(e *Emu) uint64 {
 		e.Mem.W64(e.Arg(0), uint64(time.Since(e.started).Nanoseconds()/100))
 		return 0
-	})
-	reg(k, "QueryInterruptTimePrecise", func(e *Emu) uint64 {
+	}))
+	reg(k, "QueryInterruptTimePrecise", kuserAfter(func(e *Emu) uint64 {
 		e.Mem.W64(e.Arg(0), uint64(time.Since(e.started).Nanoseconds()/100))
 		return 0
-	})
-	ft := func(e *Emu) uint64 { e.Mem.W64(e.Arg(0), unixToFiletime(time.Now())); return 0 }
+	}))
+	ft := kuserAfter(func(e *Emu) uint64 { e.Mem.W64(e.Arg(0), unixToFiletime(time.Now())); return 0 })
 	reg(k, "GetSystemTimeAsFileTime", ft)
 	reg(k, "GetSystemTimePreciseAsFileTime", ft)
 	reg(dNt, "NtQuerySystemTime", ft)
-	reg(dNt, "RtlGetSystemTimePrecise", func(e *Emu) uint64 { return unixToFiletime(time.Now()) })
-	reg(k, "GetSystemTime", func(e *Emu) uint64 { e.writeSystemTime(e.Arg(0), time.Now().UTC()); return 0 })
-	reg(k, "GetLocalTime", func(e *Emu) uint64 { e.writeSystemTime(e.Arg(0), time.Now()); return 0 })
+	reg(dNt, "RtlGetSystemTimePrecise", kuserAfter(func(e *Emu) uint64 { return unixToFiletime(time.Now()) }))
+	reg(k, "GetSystemTime", kuserAfter(func(e *Emu) uint64 { e.writeSystemTime(e.Arg(0), time.Now().UTC()); return 0 }))
+	reg(k, "GetLocalTime", kuserAfter(func(e *Emu) uint64 { e.writeSystemTime(e.Arg(0), time.Now()); return 0 }))
 	reg(k, "SetLocalTime", func(e *Emu) uint64 { return e.fail(errAccessDenied) })
 	reg(k, "SetSystemTime", func(e *Emu) uint64 { return e.fail(errAccessDenied) })
 	reg(k, "FileTimeToSystemTime", func(e *Emu) uint64 {

@@ -42,8 +42,9 @@ type Section struct {
 	Chars          uint32
 }
 
+// File is the parsed headers of an image; it keeps no reference to the
+// image bytes (a loaded module's file can be tens of MB).
 type File struct {
-	Data            []byte
 	Machine         uint16
 	Characteristics uint16
 	ImageBase       uint64
@@ -68,7 +69,7 @@ func Parse(data []byte) (*File, error) {
 	if off+24 > len(data) || string(data[off:off+4]) != "PE\x00\x00" {
 		return nil, errors.New("missing PE signature (16-bit DOS program?)")
 	}
-	f := &File{Data: data}
+	f := &File{}
 	fh := data[off+4:]
 	f.Machine = le.Uint16(fh[0:])
 	nsec := int(le.Uint16(fh[2:]))

@@ -102,6 +102,17 @@ func init() {
 		if s.bound {
 			return e.wsaFail(wsaEINVAL)
 		}
+		if s.typ == wsSockStream {
+			// Windows binds a TCP socket over connections of a closed
+			// listener that linger in TIME_WAIT, with or without
+			// SO_REUSEADDR / SO_EXCLUSIVEADDRUSE; a BSD host refuses that
+			// unless SO_REUSEADDR is set, which still keeps a bind over an
+			// active listener failing (WSAEADDRINUSE). The guest-visible
+			// option value is s.reuseAddr.
+			if err := syscall.SetsockoptInt(s.fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+				return e.wsaFail(wsaErr(err))
+			}
+		}
 		if err := syscall.Bind(s.fd, sa); err != nil {
 			return e.wsaFail(wsaErr(err))
 		}

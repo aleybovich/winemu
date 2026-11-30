@@ -100,7 +100,7 @@ func TestConcurrentFindRegion(t *testing.T) {
 }
 
 // TestCacheInvalidation checks that a Cache never serves a chunk the chunk
-// tables no longer hold.
+// tables no longer hold once its owner has called Sync.
 func TestCacheInvalidation(t *testing.T) {
 	const a = 0x100000
 	fault := func(f func()) (got bool) {
@@ -121,6 +121,7 @@ func TestCacheInvalidation(t *testing.T) {
 		var k Cache
 		fill(&k, m)
 		m.Unmap(a)
+		k.Sync(m)
 		if !fault(func() { k.R64(m, a) }) {
 			t.Fatal("read after unmap did not fault")
 		}
@@ -134,6 +135,7 @@ func TestCacheInvalidation(t *testing.T) {
 		var k Cache
 		fill(&k, m)
 		m.SetCommitted(r, a, ChunkSize, false)
+		k.Sync(m)
 		if !fault(func() { k.R64(m, a) }) {
 			t.Fatal("read after decommit did not fault")
 		}
@@ -149,6 +151,7 @@ func TestCacheInvalidation(t *testing.T) {
 		fill(&k, m)
 		m.Unmap(a)
 		m.Map(a, ChunkSize, PageReadWrite, MemPrivate, "t")
+		k.Sync(m)
 		k.W64(m, a, 2)
 		if v := m.R64(a); v != 2 {
 			t.Fatalf("store went to a stale chunk: memory reads %#x, want 2", v)
@@ -160,6 +163,7 @@ func TestCacheInvalidation(t *testing.T) {
 		var k Cache
 		fill(&k, m)
 		m.DisableFastWrite()
+		k.Sync(m)
 		m.BeginJournal()
 		k.W64(m, a, 2)
 		if j, _ := m.EndJournal(); len(j) != 1 || j[0].Addr != a {
@@ -175,6 +179,7 @@ func TestCacheInvalidation(t *testing.T) {
 		k.W8(m, 0x101000, 1) // ... then materialise and cache the fresh one for stores
 		k.W8(m, 0x101000, 1)
 		m.WatchCode(0x101000)
+		k.Sync(m)
 		*hits = nil
 		k.W8(m, 0x101000, 2)
 		if len(*hits) != 1 || !m.CodeWritten {

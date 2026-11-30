@@ -36,6 +36,7 @@ var fuzzOps1 = []byte{
 var fuzzOps0F = []byte{
 	0x40, 0x42, 0x44, 0x45, 0x47, 0x4C, 0x4F, 0x4A, 0x80, 0x84, 0x85, 0x8C, 0x8F, 0x90, 0x92, 0x94, 0x95, 0x9C, 0x9F, 0x9A,
 	0xAF, 0xB6, 0xB7, 0xBE, 0xBF, 0x1F, 0x18, 0xA3, 0xBA, 0xBC, 0xC8, 0xB1,
+	0xAB, 0xB3, 0xBB, 0xBD, 0xB8, 0xB0, 0xC0, 0xC1, 0xCB, 0xCF, 0x38, 0xF0, // J2e2 integer forms (0xF0: a LOCK form, fuzzLockInstr)
 }
 
 func fuzzVal(r *rand.Rand) uint64 {
@@ -56,9 +57,49 @@ func fuzzVal(r *rand.Rand) uint64 {
 	return r.Uint64()
 }
 
+// fuzzLockInstr emits a LOCK-prefixed read-modify-write instruction with a
+// memory operand (ModRM.reg fixed where it selects the operation), or a
+// CRC32 with a memory source. It draws
+// from its own source (seeded by fuzzInstr from the bytes it generated), so
+// the main stream, and with it the rest of the corpus, stays as it was.
+func fuzzLockInstr(r *rand.Rand) []byte {
+	forms := [][]byte{ // opcode bytes, then ModRM.reg (8: random)
+		{0x01, 8}, {0x08, 8}, {0x29, 8}, {0x31, 8}, {0x83, 0}, {0x81, 5}, {0x86, 8}, {0x87, 8},
+		{0xF6, 2}, {0xF7, 3}, {0xFE, 0}, {0xFF, 1}, {0x0F, 0xBA, 5}, {0x0F, 0xBA, 7}, {0x0F, 0xAB, 8},
+		{0x0F, 0xB1, 8}, {0x0F, 0xB0, 8}, {0x0F, 0xC1, 8}, {0x0F, 0xC0, 8},
+		{0xF2, 0x0F, 0x38, 0xF0, 8}, {0xF2, 0x0F, 0x38, 0xF1, 8}, // CRC32 r, m (F2 instead of LOCK)
+	}
+	f := forms[r.Intn(len(forms))]
+	b := []byte{0xF0}
+	if f[0] == 0xF2 {
+		b, f = []byte{0xF2}, f[1:]
+	}
+	if r.Intn(2) == 0 {
+		b = append(b, 0x40|byte(r.Intn(16)))
+	}
+	b = append(b, f[:len(f)-1]...)
+	reg := f[len(f)-1]
+	if reg == 8 {
+		reg = byte(r.Intn(8))
+	}
+	modrm := byte(r.Intn(3))<<6 | reg<<3 | byte(r.Intn(8))
+	b = append(b, modrm)
+	if modrm&7 == 4 {
+		b = append(b, byte(r.Intn(256))&^0xC0|byte(r.Intn(2))<<6)
+	}
+	if modrm>>6 == 0 && modrm&7 == 5 {
+		b = append(b, byte(r.Intn(64)), 0, 0, 0)
+	}
+	for range r.Intn(6) {
+		b = append(b, byte(r.Intn(256)))
+	}
+	return b
+}
+
 // fuzzInstr emits one random instruction.
 func fuzzInstr(r *rand.Rand) []byte {
 	var b []byte
+	lockForm := false
 	for range r.Intn(3) {
 		b = append(b, []byte{0x66, 0x66, 0xF3, 0xF2, 0x64, 0x65, 0x2E, 0x67, 0xF0}[r.Intn(9)])
 	}
@@ -67,6 +108,12 @@ func fuzzInstr(r *rand.Rand) []byte {
 	}
 	if r.Intn(5) == 0 {
 		b = append(b, 0x0F, fuzzOps0F[r.Intn(len(fuzzOps0F))])
+		switch b[len(b)-1] {
+		case 0x38: // MOVBE / CRC32 (F2 prefix)
+			b = append(b, 0xF0|byte(r.Intn(2)))
+		case 0xF0:
+			lockForm = r.Intn(2) >= 0 // draws like the 0x38 case: keeps the stream of the earlier corpus
+		}
 	} else {
 		b = append(b, fuzzOps1[r.Intn(len(fuzzOps1))])
 	}
@@ -85,6 +132,13 @@ func fuzzInstr(r *rand.Rand) []byte {
 	// trailing bytes for displacement/immediates
 	for range r.Intn(9) {
 		b = append(b, byte(r.Intn(256)))
+	}
+	if lockForm { // the marker of fuzzOps0F
+		var seed int64
+		for _, x := range b {
+			seed = seed*131 + int64(x)
+		}
+		return fuzzLockInstr(rand.New(rand.NewSource(seed)))
 	}
 	return b
 }

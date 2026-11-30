@@ -96,6 +96,8 @@ type Memory struct {
 	// gen changes (newGen) whenever a chunk leaves l1 or w1; a Cache filled
 	// under another generation is discarded (cache.go).
 	gen atomic.Uint64
+
+	chunks, l2s atomic.Int64 // materialised private chunks, l1 second-level tables (stats.go)
 }
 
 func New() *Memory {
@@ -201,8 +203,9 @@ func (m *Memory) Unmap(base uint64) bool {
 func (m *Memory) dropChunks(base, size uint64) {
 	m.noteWrite(base, size)
 	for a := base; a < base+size; a += ChunkSize {
-		if t := m.l1[a>>32]; t != nil {
+		if t := m.l1[a>>32]; t != nil && t[(a>>16)&(l2Size-1)] != nil {
 			t[(a>>16)&(l2Size-1)] = nil
+			m.chunks.Add(-1)
 		}
 		m.setW1(a, nil)
 	}
@@ -221,8 +224,9 @@ func (m *Memory) Zero(base, size uint64) {
 		if sc := m.sharedChunk(base); sc != nil {
 			copyInShared(sc, off, make([]byte, n))
 		} else if off == 0 && n == ChunkSize {
-			if t := m.l1[base>>32]; t != nil {
+			if t := m.l1[base>>32]; t != nil && t[(base>>16)&(l2Size-1)] != nil {
 				t[(base>>16)&(l2Size-1)] = nil
+				m.chunks.Add(-1)
 			}
 			m.setW1(base, nil)
 			m.newGen()
@@ -266,8 +270,10 @@ func (m *Memory) chunkFor(a uint64, write bool) *chunk {
 	if t == nil {
 		t = new([l2Size]*chunk)
 		m.l1[hi] = t
+		m.l2s.Add(1)
 	}
 	c := new(chunk)
+	m.chunks.Add(1)
 	t[(a>>16)&(l2Size-1)] = c
 	m.publishW1(a, c)
 	return c

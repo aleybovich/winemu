@@ -1,6 +1,7 @@
 package win
 
 import (
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -73,6 +74,25 @@ func (e *Emu) fileRead(fo *fileObj, p []byte) (int, error) {
 	}
 	return fo.f.Read(p)
 }
+
+// regularFile reports whether fileRead and fileWrite on fo go straight to
+// fo.f (no NUL device, pipe, console or directory) and fo.f is a regular
+// host file, where reading piece by piece equals one read (a FIFO or a
+// character device returns short counts and can block on the next read).
+func regularFile(fo *fileObj) bool {
+	return fo.f != nil && fo.reg && fo.kind == fileDisk && fo.console == 0 && !fo.isDir && !fo.nul && fo.pipe == nil
+}
+
+// hostRegular reports whether f is a regular host file (fileObj.reg).
+func hostRegular(f *os.File) bool {
+	st, err := f.Stat()
+	return err == nil && st.Mode().IsRegular()
+}
+
+// maxDirectRead bounds ReadFile's chunk-wise reads: one os.File.Read
+// returns at most 1 GiB (internal/poll maxRW), so a larger request is a
+// short read there and keeps that single-read path.
+const maxDirectRead = 1 << 30
 
 // blockOnEmptyPipe makes the calling thread wait while fo is a pipe with no
 // data and an open write end; the API call is re-executed when the thread
@@ -159,7 +179,7 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 			return e.handles.add(&fileObj{nul: true, kind: fileChar, win: "NUL"})
 		case "CONIN$":
 			fo := *e.fileObj(stdInputHandle)
-			fo.refs = 0
+			fo.refs, fo.fdc = 0, nil // the copy shares f: never park it
 			return e.handles.add(&fo)
 		case "CONOUT$", "CON":
 			fo := *e.fileObj(stdOutputHandle)
@@ -168,6 +188,7 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 				fo = *e.fileObj(stdInputHandle)
 				fo.refs = 0
 			}
+			fo.fdc = nil // the copy shares f: never park it
 			return e.handles.add(&fo)
 		}
 		return e.fail(errFileNotFound)
@@ -241,23 +262,44 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 	if flags&attrReadonly != 0 {
 		perm = 0o444
 	}
-	f, err := os.OpenFile(host, of, perm)
-	if err != nil && of&(os.O_WRONLY|os.O_RDWR) == 0 && !read {
-		// metadata-only open of an unreadable file
-		f, err = os.Open(host)
+	cacheFlags, cacheable := fdCacheFlags(of)
+	cacheable = cacheable && flags&0x04000000 == 0
+	var f *os.File
+	var openSt os.FileInfo
+	if cacheable && exists {
+		f, openSt = hostFdc.take(host, cacheFlags, st)
 	}
-	if err != nil {
-		code := winErr(err)
-		if code == errFileNotFound {
-			if _, e2 := os.Stat(filepath.Dir(host)); e2 != nil {
-				code = errPathNotFound
-			}
+	if f == nil {
+		var err error
+		f, err = os.OpenFile(host, of, perm)
+		if (errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)) && hostFdc.drop() {
+			f, err = os.OpenFile(host, of, perm)
 		}
-		return e.failH(code)
+		if err != nil && of&(os.O_WRONLY|os.O_RDWR) == 0 && !read {
+			// metadata-only open of an unreadable file
+			f, err = os.Open(host)
+		}
+		if err != nil {
+			code := winErr(err)
+			if code == errFileNotFound {
+				if _, e2 := os.Stat(filepath.Dir(host)); e2 != nil {
+					code = errPathNotFound
+				}
+			}
+			return e.failH(code)
+		}
+		openSt, err = f.Stat()
+		if err != nil {
+			openSt = nil
+		}
 	}
 	fo := &fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, access: access,
+		reg:      openSt != nil && openSt.Mode().IsRegular(),
 		append:   access&fileAppendData != 0 && access&(fileWriteData|genericWrite) == 0,
 		delClose: flags&0x04000000 != 0}
+	if cacheable && fo.reg && exists && os.SameFile(st, openSt) { // not for a file this open created
+		fo.fdc, fo.fdcHost, fo.fdcFlags, fo.openSt = hostFdc, host, cacheFlags, openSt
+	}
 	e.SetLastError(lastErr)
 	return e.handles.add(fo)
 }
@@ -525,24 +567,37 @@ func init() {
 		if e.blockOnEmptyPipe(fo) {
 			return 0
 		}
-		tmp := make([]byte, n)
 		var got int
 		var err error
-		if isOSPipe(fo) {
-			var again bool
-			got, err, again = e.pipeIO(fo, tmp, false)
-			if again {
-				e.block(func() bool { return true }, 1)
-				return 0
-			}
-			if err == io.EOF {
-				return e.fail(errBrokenPipe)
-			}
+		if n > 0 && n <= maxDirectRead && regularFile(fo) && e.Mem.CanAccess(buf, uint64(n)) {
+			// straight into guest memory; an unmapped buffer takes the
+			// staging path below, which faults after the read as before
+			got = e.Mem.WriteFunc(buf, int(n), func(p []byte) int {
+				if err != nil {
+					return 0
+				}
+				var k int
+				k, err = fo.f.Read(p)
+				return k
+			})
 		} else {
-			got, err = e.fileRead(fo, tmp)
-		}
-		if got > 0 {
-			e.Mem.Write(buf, tmp[:got])
+			tmp := make([]byte, n)
+			if isOSPipe(fo) {
+				var again bool
+				got, err, again = e.pipeIO(fo, tmp, false)
+				if again {
+					e.block(func() bool { return true }, 1)
+					return 0
+				}
+				if err == io.EOF {
+					return e.fail(errBrokenPipe)
+				}
+			} else {
+				got, err = e.fileRead(fo, tmp)
+			}
+			if got > 0 {
+				e.Mem.Write(buf, tmp[:got])
+			}
 		}
 		if nread != 0 {
 			e.Mem.W32(nread, uint32(got))
@@ -582,10 +637,21 @@ func init() {
 				fo.f.Seek(off, io.SeekStart)
 			}
 		}
-		data := e.Mem.ReadBytes(buf, int(n))
 		var got int
 		var err error
-		if isOSPipe(fo) {
+		if n > 0 && regularFile(fo) && e.Mem.CanAccess(buf, uint64(n)) {
+			// straight from guest memory (fileWrite for a regular file); an
+			// unmapped buffer takes the staging path, which faults before
+			// writing anything as before
+			if fo.append {
+				fo.f.Seek(0, io.SeekEnd)
+			}
+			got = e.Mem.ReadFunc(buf, int(n), func(p []byte) int {
+				var k int
+				k, err = fo.f.Write(p)
+				return k
+			})
+		} else if data := e.Mem.ReadBytes(buf, int(n)); isOSPipe(fo) {
 			if e.inWait() {
 				e.endWait()
 			}
@@ -891,6 +957,7 @@ func init() {
 					return e.fail(errAlreadyExists)
 				}
 			}
+			hostFdc.forget(dst)
 			if err := os.Rename(fo.host, dst); err != nil {
 				return e.fail(winErr(err))
 			}
@@ -963,6 +1030,7 @@ func init() {
 		if st.IsDir() {
 			return e.fail(errAccessDenied)
 		}
+		hostFdc.forget(h)
 		if err := os.Remove(h); err != nil {
 			return e.fail(winErr(err))
 		}
@@ -1020,9 +1088,11 @@ func init() {
 		if _, err := os.Lstat(hd); err == nil && flags&1 == 0 && !strings.EqualFold(hs, hd) {
 			return e.fail(errAlreadyExists)
 		}
+		hostFdc.forget(hd)
 		if err := os.Rename(hs, hd); err != nil {
 			if flags&2 != 0 { // COPY_ALLOWED
 				if err2 := copyFile(hs, hd); err2 == nil {
+					hostFdc.forget(hs)
 					os.Remove(hs)
 					return 1
 				}

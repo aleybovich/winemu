@@ -77,6 +77,11 @@ type Thread struct {
 	booted     bool
 	name       string
 	xop        any // state of a builtin blocking across re-execution, or a pool thread's work (threadpool_wait.go)
+
+	// the last API calls (hle indexes) for the hang dump (hangdump.go);
+	// apiN counts them, entry i is at apiRing[i%hangRingLen]
+	apiRing [hangRingLen]uint32
+	apiN    uint64
 }
 
 type callFrame struct{ want, saveSP uint64 }
@@ -121,6 +126,14 @@ type Emu struct {
 	exeHost  string
 	exitCode uint32
 	started  time.Time
+	// kuserAt is when the KUSER times were last written, in the units of
+	// the cadence clock (updateKUSER in process.go). Counter clock
+	// (kuserTickInterval != 0, darwin/arm64): the raw kuserTick() value
+	// (CNTVCT) of that refresh, a uint64 tick count stored bit for bit -
+	// the type name misleads there, it is not nanoseconds and must not be
+	// used as a time.Duration. Fallback (monotonic clock): the time since
+	// started, a real Duration.
+	kuserAt time.Duration
 
 	tlsModules []*Module
 	tlsSlots   [1088]bool
@@ -252,6 +265,9 @@ func (e *Emu) hyper(c *cpu.CPU, idx uint32) {
 		panic(&cpu.Exception{Code: cpu.ExcIllegalInstr, Addr: c.IP0, Msg: "bad hypercall"})
 	}
 	h := e.hle[idx]
+	t := e.Cur
+	t.apiRing[t.apiN%hangRingLen] = idx
+	t.apiN++
 	e.skipRet = false
 	e.updateKUSER()
 	var r uint64
@@ -551,7 +567,7 @@ func (e *Emu) runSlice(t *Thread, n int) (restored bool) {
 	e.Cur = t
 	defer func() { e.Cur = prev }()
 	c := t.CPU
-	e.updateKUSER()
+	e.refreshKUSER()
 	r := e.protect(func() { c.Run(n) })
 	for r != nil {
 		switch v := r.(type) {
@@ -797,6 +813,15 @@ func (e *Emu) symbolize(addr uint64) string {
 	}
 	if !m.Native {
 		off := addr - m.Base
+		for i := range m.bodies { // guest-code bodies and their thunks (guestcrt.go)
+			b := &m.bodies[i]
+			switch {
+			case addr == b.addr, addr >= b.thunk && addr < b.thunk+thunkSize:
+				return m.Name + "!" + b.name
+			case addr > b.addr && addr < b.addr+b.size:
+				return fmt.Sprintf("%s!%s+%#x", m.Name, b.name, addr-b.addr)
+			}
+		}
 		for name, a := range m.exports {
 			if addr >= a && addr < a+thunkSize {
 				return m.Name + "!" + name

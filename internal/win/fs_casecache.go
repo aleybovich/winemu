@@ -3,6 +3,8 @@ package win
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -84,7 +86,115 @@ func listDir(d string, st os.FileInfo) ([]string, bool) {
 	}
 	dirCache.m[d] = &dirListing{mtime: mt, listed: listed, names: names}
 	dirCache.Unlock()
+	noteCaseInsensitive(d, st, names)
 	return names, true
+}
+
+// Case-insensitive directories (APFS and HFS+ by default): there a failed
+// lstat of a name already shows that no entry differs from it only in ASCII
+// case, so a missing name need not be looked up in a fresh listing. The
+// property is recorded per directory inode once a listing proves it: an
+// entry whose ASCII-case-swapped name is not in the listing but lstat-s to
+// the same file. Only on macOS, where case sensitivity belongs to the
+// volume: where it is a directory attribute (ext4 casefold) a record could
+// outlive its directory and describe a new one with the same inode number.
+type dirID struct{ dev, ino uint64 }
+
+var ciDirs sync.Map // dirID -> struct{}
+
+func dirIDOf(st os.FileInfo) (dirID, bool) {
+	s, ok := st.Sys().(*syscall.Stat_t)
+	if !ok || s == nil {
+		return dirID{}, false
+	}
+	return dirID{uint64(s.Dev), uint64(s.Ino)}, true
+}
+
+func swapASCIICase(n string) string {
+	b := []byte(n)
+	for i, c := range b {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+			b[i] = c ^ 0x20
+		}
+	}
+	return string(b)
+}
+
+// noteCaseInsensitive records d (stat st, listing names) as case-insensitive
+// when a listed name proves it.
+func noteCaseInsensitive(d string, st os.FileInfo, names []string) {
+	id, ok := dirIDOf(st)
+	if !ok || runtime.GOOS != "darwin" {
+		return
+	}
+	if _, known := ciDirs.Load(id); known {
+		return
+	}
+	for _, n := range names {
+		sw := swapASCIICase(n)
+		if sw == n {
+			continue
+		}
+		if slices.Contains(names, sw) {
+			return // both spellings are separate entries: case-sensitive
+		}
+		a, err1 := os.Lstat(filepath.Join(d, n))
+		b, err2 := os.Lstat(filepath.Join(d, sw))
+		if err1 == nil && err2 == nil && os.SameFile(a, b) {
+			ciDirs.Store(id, struct{}{})
+		}
+		return
+	}
+}
+
+// missingInCIDir reports whether d (stat st) is known case-insensitive and
+// has no entry that strings.EqualFold-matches base. For an ASCII base the
+// only EqualFold variants beyond ASCII case are U+017F (s) and U+212A (k),
+// which the file system may not fold; every spelling with those at the s/k
+// positions is lstat-ed too. Any lstat that does not fail with "not exist"
+// answers false (the caller then reads the listing as before).
+func missingInCIDir(d string, st os.FileInfo, base string) bool {
+	id, ok := dirIDOf(st)
+	if !ok {
+		return false
+	}
+	if _, ci := ciDirs.Load(id); !ci {
+		return false
+	}
+	var sk []int
+	for i := 0; i < len(base); i++ {
+		c := base[i]
+		if c >= 0x80 {
+			return false
+		}
+		if c|0x20 == 's' || c|0x20 == 'k' {
+			sk = append(sk, i)
+		}
+	}
+	if len(sk) > 3 {
+		return false
+	}
+	for mask := 0; mask < 1<<len(sk); mask++ {
+		var b strings.Builder
+		prev := 0
+		for j, i := range sk {
+			if mask&(1<<j) == 0 {
+				continue
+			}
+			b.WriteString(base[prev:i])
+			if base[i]|0x20 == 's' {
+				b.WriteString("\u017f")
+			} else {
+				b.WriteString("\u212a")
+			}
+			prev = i + 1
+		}
+		b.WriteString(base[prev:])
+		if _, err := os.Lstat(filepath.Join(d, b.String())); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
 }
 
 // forgetDir drops d's cached listing (after a case-corrected match vanished).
@@ -124,6 +234,9 @@ func resolveMissing(h string) string {
 		if p := filepath.Join(dir, base); lstatOK(p) { // exact case wins under the corrected parent too
 			return p
 		}
+	}
+	if missingInCIDir(dir, st, base) {
+		return filepath.Join(dir, base)
 	}
 	for range 2 {
 		names, ok := listDir(dir, st)

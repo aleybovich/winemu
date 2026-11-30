@@ -105,6 +105,11 @@ type CPU struct {
 	GSBase uint64
 	FPU    FPU
 
+	// pending flags of the block engine (block_flags.go); before mc, so that
+	// native code reaches its byte fields with one unscaled 12-bit offset
+	// (TestJITLayoutReach)
+	lf lazyFlags
+
 	Mem *mem.Memory
 	mc  mem.Cache // this thread's last-chunk cache for the scalar accesses to Mem
 
@@ -114,9 +119,8 @@ type CPU struct {
 	Stop   bool // breaks out of Run
 	ICount uint64
 
-	Engine      Engine    // how Run executes code (block.go)
-	sharedSlice bool      // the current slice runs in shared (locked-instruction) mode
-	lf          lazyFlags // pending flags of the block engine (block_flags.go)
+	Engine      Engine // how Run executes code (block.go)
+	sharedSlice bool   // the current slice runs in shared (locked-instruction) mode
 
 	// CPUID customisation
 	CPUIDHook func(leaf, sub uint32) (a, b, c, d uint32, ok bool)
@@ -139,6 +143,9 @@ type CPU struct {
 	// code fetch cache
 	codeBase uint64
 	code     *[mem.ChunkSize]byte
+
+	// JIT exit protocol (jitlayout.go); last, so no other field moves.
+	JIT JITExit
 }
 
 func New(m *mem.Memory) *CPU {
@@ -150,7 +157,9 @@ func New(m *mem.Memory) *CPU {
 
 // noCode is the fetch-cache base meaning "no chunk cached": RIP - noCode is
 // at least ChunkSize for every user-mode (and every canonical low) address.
-// (^0 made every RIP below 64 KiB index the nil chunk.)
+// (^0 made every RIP below 64 KiB index the nil chunk.) Any base still
+// matches some 64 KiB of RIPs (here the non-canonical 1<<63...), so the fetch
+// hits also require a cached chunk.
 const noCode = 1 << 63
 
 // Clone returns a copy suitable for a new thread.
@@ -161,9 +170,14 @@ func (c *CPU) String() string {
 		c.RIP, c.R[0], c.R[3], c.R[1], c.R[2], c.R[6], c.R[7], c.R[5], c.R[4], c.R[8], c.R[9], c.R[10], c.R[11], c.R[12], c.R[13], c.R[14], c.R[15], c.Flags)
 }
 
+// DropMemCache forgets the chunks this CPU's access cache holds (the address
+// space was released: mem.Memory.Release). The CPU must not be running.
+func (c *CPU) DropMemCache() { c.mc.Sync(c.Mem) }
+
 // Run executes up to n instructions or until Stop is set.
 func (c *CPU) Run(n int) {
 	c.Stop = false
+	c.mc.Sync(c.Mem) // chunks may have left the tables since the last Run (mem.Cache)
 	if c.Engine != EngineInterp {
 		c.runBlocks(n)
 		return
@@ -213,7 +227,7 @@ func (c *CPU) ud() {
 // instruction fetch
 
 func (c *CPU) f8() uint8 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize {
+	if off := c.RIP - c.codeBase; off < mem.ChunkSize && c.code != nil {
 		c.RIP++
 		return c.code[uint16(off)]
 	}
@@ -229,7 +243,7 @@ func (c *CPU) f8slow() uint8 {
 }
 
 func (c *CPU) f16() uint16 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize-1 {
+	if off := c.RIP - c.codeBase; off < mem.ChunkSize-1 && c.code != nil {
 		c.RIP += 2
 		return uint16(c.code[uint16(off)]) | uint16(c.code[uint16(off+1)])<<8
 	}
@@ -238,7 +252,7 @@ func (c *CPU) f16() uint16 {
 }
 
 func (c *CPU) f32() uint32 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize-3 {
+	if off := c.RIP - c.codeBase; off < mem.ChunkSize-3 && c.code != nil {
 		c.RIP += 4
 		return le.Uint32(c.code[uint16(off):])
 	}
@@ -254,7 +268,7 @@ func (c *CPU) f32slow() uint32 {
 
 // f8slow2 is f8 without inlining pressure (used by slow multi-byte paths).
 func (c *CPU) f8slow2() uint8 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize {
+	if off := c.RIP - c.codeBase; off < mem.ChunkSize && c.code != nil {
 		c.RIP++
 		return c.code[uint16(off)]
 	}
@@ -269,8 +283,8 @@ func (c *CPU) f64() uint64 {
 // ---------------------------------------------------------------------------
 // registers
 
-var sizeMask = [9]uint64{1: 0xFF, 2: 0xFFFF, 4: 0xFFFFFFFF, 8: 0xFFFFFFFFFFFFFFFF}
-var signBit = [9]uint64{1: 0x80, 2: 0x8000, 4: 0x80000000, 8: 0x8000000000000000}
+var sizeMask = [16]uint64{1: 0xFF, 2: 0xFFFF, 4: 0xFFFFFFFF, 8: 0xFFFFFFFFFFFFFFFF}
+var signBit = [16]uint64{1: 0x80, 2: 0x8000, 4: 0x80000000, 8: 0x8000000000000000}
 
 func (c *CPU) getReg(r uint8, sz uint8) uint64 {
 	switch sz {
@@ -308,12 +322,21 @@ func (c *CPU) setReg(r uint8, sz uint8, v uint64) {
 func (c *CPU) rdMem(a uint64, sz uint8) uint64 {
 	switch sz {
 	case 8:
+		if v, ok := c.mc.Hit64(a); ok {
+			return v
+		}
 		return c.mc.R64(c.Mem, a)
 	case 4:
+		if v, ok := c.mc.Hit32(a); ok {
+			return uint64(v)
+		}
 		return uint64(c.mc.R32(c.Mem, a))
 	case 2:
 		return uint64(c.mc.R16(c.Mem, a))
 	default:
+		if v, ok := c.mc.Hit8(a); ok {
+			return uint64(v)
+		}
 		return uint64(c.mc.R8(c.Mem, a))
 	}
 }
@@ -321,24 +344,38 @@ func (c *CPU) rdMem(a uint64, sz uint8) uint64 {
 func (c *CPU) wrMem(a uint64, sz uint8, v uint64) {
 	switch sz {
 	case 8:
-		c.mc.W64(c.Mem, a, v)
+		if !c.mc.Put64(a, v) {
+			c.mc.W64(c.Mem, a, v)
+		}
 	case 4:
-		c.mc.W32(c.Mem, a, uint32(v))
+		if !c.mc.Put32(a, uint32(v)) {
+			c.mc.W32(c.Mem, a, uint32(v))
+		}
 	case 2:
 		c.mc.W16(c.Mem, a, uint16(v))
 	default:
-		c.mc.W8(c.Mem, a, uint8(v))
+		if !c.mc.Put8(a, uint8(v)) {
+			c.mc.W8(c.Mem, a, uint8(v))
+		}
 	}
 }
 
+// Push and Pop are for callers outside Run (the CPU uses push64 and pop).
 func (c *CPU) Push(v uint64) {
-	sp := c.R[RSP] - 8
-	c.mc.W64(c.Mem, sp, v)
-	c.R[RSP] = sp
+	c.mc.Sync(c.Mem)
+	c.push64(v)
 }
 
 func (c *CPU) Pop() uint64 {
-	v := c.mc.R64(c.Mem, c.R[RSP])
+	c.mc.Sync(c.Mem)
+	return c.pop()
+}
+
+func (c *CPU) pop() uint64 {
+	v, ok := c.mc.Hit64(c.R[RSP])
+	if !ok {
+		v = c.mc.R64(c.Mem, c.R[RSP])
+	}
 	c.R[RSP] += 8
 	return v
 }

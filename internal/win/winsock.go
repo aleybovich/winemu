@@ -112,6 +112,7 @@ type sockObj struct {
 	closeSeen bool
 
 	exclusive          bool
+	reuseAddr          bool // guest-visible SO_REUSEADDR of a stream socket (the host option is forced at bind)
 	lingerOn, lingerS  uint16
 	rcvTimeo, sndTimeo uint32
 	sendDone           map[*Thread]int // bytes already sent by a blocked send
@@ -398,27 +399,32 @@ func fdReady(fd int, write bool) bool {
 }
 
 // fdPoll returns readability and writability (incl. error) for each fd.
-// Fds that select cannot handle are reported ready so callers retry the
-// host call itself.
+// Fds that select cannot examine (negative; closed, which fails the whole
+// call) are reported ready so callers retry the host call itself.
 func fdPoll(fds []int) (rd, wr []bool) {
 	rd, wr = make([]bool, len(fds)), make([]bool, len(fds))
-	var r, w, x syscall.FdSet
 	hi := -1
 	for i, fd := range fds {
-		if fd < 0 || fd >= len(r.Bits)*fdSetWordBits {
+		if fd < 0 {
 			rd[i], wr[i] = true, true
 			continue
 		}
-		sockFdSet(&r, fd)
-		sockFdSet(&w, fd)
-		sockFdSet(&x, fd)
 		hi = max(hi, fd)
 	}
 	if hi < 0 {
 		return
 	}
+	r, w, x := newFdSet(hi), newFdSet(hi), newFdSet(hi)
 	for {
-		err := hostSelect(hi+1, &r, &w, &x)
+		clear(r)
+		for _, fd := range fds {
+			if fd >= 0 {
+				r.set(fd)
+			}
+		}
+		copy(w, r)
+		copy(x, r)
+		err := hostSelect(hi+1, r, w, x, &syscall.Timeval{})
 		if err == syscall.EINTR {
 			continue
 		}
@@ -431,11 +437,11 @@ func fdPoll(fds []int) (rd, wr []bool) {
 		break
 	}
 	for i, fd := range fds {
-		if fd < 0 || fd >= len(r.Bits)*fdSetWordBits {
+		if fd < 0 {
 			continue
 		}
-		rd[i] = sockFdIsSet(&r, fd) || sockFdIsSet(&x, fd)
-		wr[i] = sockFdIsSet(&w, fd) || sockFdIsSet(&x, fd)
+		rd[i] = r.isSet(fd) || x.isSet(fd)
+		wr[i] = w.isSet(fd) || x.isSet(fd)
 	}
 	return
 }

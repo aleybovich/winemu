@@ -5,46 +5,46 @@ package cpu
 // The fused op counts as two instructions (op.extra = 1).
 
 func opCmp64RRJ(c *CPU, o *op) bool {
-	a, b := c.R[o.rm], c.R[o.r]
+	a, b := c.R[o.rm&15], c.R[o.r&15]
 	c.lf = lazyFlags{kind: lfSub, sz: 8, a: a, b: b, r: (a - b)}
 	return c.branch(o)
 }
 
 func opCmp64RIJ(c *CPU, o *op) bool {
-	a, b := c.R[o.rm], o.imm
+	a, b := c.R[o.rm&15], o.imm
 	c.lf = lazyFlags{kind: lfSub, sz: 8, a: a, b: b, r: (a - b)}
 	return c.branch(o)
 }
 
 func opCmp32RRJ(c *CPU, o *op) bool {
-	a, b := c.R[o.rm]&0xFFFFFFFF, c.R[o.r]&0xFFFFFFFF
+	a, b := c.R[o.rm&15]&0xFFFFFFFF, c.R[o.r&15]&0xFFFFFFFF
 	c.lf = lazyFlags{kind: lfSub, sz: 4, a: a, b: b, r: (a - b) & 0xFFFFFFFF}
 	return c.branch(o)
 }
 
 func opCmp32RIJ(c *CPU, o *op) bool {
-	a, b := c.R[o.rm]&0xFFFFFFFF, o.imm&0xFFFFFFFF
+	a, b := c.R[o.rm&15]&0xFFFFFFFF, o.imm&0xFFFFFFFF
 	c.lf = lazyFlags{kind: lfSub, sz: 4, a: a, b: b, r: (a - b) & 0xFFFFFFFF}
 	return c.branch(o)
 }
 
 func opTest64RRJ(c *CPU, o *op) bool {
-	c.lf = lazyFlags{kind: lfLogic, sz: 8, r: (c.R[o.rm] & c.R[o.r])}
+	c.lf = lazyFlags{kind: lfLogic, sz: 8, r: (c.R[o.rm&15] & c.R[o.r&15])}
 	return c.branch(o)
 }
 
 func opTest64RIJ(c *CPU, o *op) bool {
-	c.lf = lazyFlags{kind: lfLogic, sz: 8, r: (c.R[o.rm] & o.imm)}
+	c.lf = lazyFlags{kind: lfLogic, sz: 8, r: (c.R[o.rm&15] & o.imm)}
 	return c.branch(o)
 }
 
 func opTest32RRJ(c *CPU, o *op) bool {
-	c.lf = lazyFlags{kind: lfLogic, sz: 4, r: (c.R[o.rm] & c.R[o.r]) & 0xFFFFFFFF}
+	c.lf = lazyFlags{kind: lfLogic, sz: 4, r: (c.R[o.rm&15] & c.R[o.r&15]) & 0xFFFFFFFF}
 	return c.branch(o)
 }
 
 func opTest32RIJ(c *CPU, o *op) bool {
-	c.lf = lazyFlags{kind: lfLogic, sz: 4, r: (c.R[o.rm] & o.imm) & 0xFFFFFFFF}
+	c.lf = lazyFlags{kind: lfLogic, sz: 4, r: (c.R[o.rm&15] & o.imm) & 0xFFFFFFFF}
 	return c.branch(o)
 }
 

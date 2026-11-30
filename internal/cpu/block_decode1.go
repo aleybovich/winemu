@@ -11,6 +11,14 @@ func rmForm(o *op, reg, mem opFn) {
 	}
 }
 
+// lockForm makes a LOCK-prefixed memory form the locked handler fn (the
+// prefix is then accepted; otherwise it makes the instruction a fallback).
+func (d *decoder) lockForm(o *op, fn opFn) {
+	if d.lock && o.mem {
+		o.fn, d.lockd = fn, true
+	}
+}
+
 // swapRM makes rm the destination for "reg, r/m" forms (register variant).
 func swapRM(o *op) { o.r, o.rm, o.rSh, o.rmSh = o.rm, o.r, o.rmSh, o.rSh }
 
@@ -38,6 +46,9 @@ func (d *decoder) op1(o *op, opc uint8) (known, end bool) {
 				o.fn = opAluMR
 				if simpleEA(o) && o.sub != 2 && o.sub != 3 {
 					o.fn = sized(o.sz, opAluMR64B, opAluMR32B, opAluMR)
+				}
+				if o.sub != 7 {
+					d.lockForm(o, opLockAluMR)
 				}
 			default:
 				o.fn = sized(o.sz, opAluRM64, opAluRM32, opAluRM)
@@ -122,6 +133,9 @@ func (d *decoder) op1(o *op, opc uint8) (known, end bool) {
 			o.imm = d.imm(o.sz)
 		}
 		rmForm(o, aluPick(o, 1, opAluRI), opAluMI)
+		if o.sub != 7 {
+			d.lockForm(o, opLockAluMI)
+		}
 	case 0x84, 0x85:
 		if opc == 0x84 {
 			o.sz = 1
@@ -138,6 +152,16 @@ func (d *decoder) op1(o *op, opc uint8) (known, end bool) {
 				o.fn = opTest8RR
 			}
 		}
+	case 0x86, 0x87: // XCHG r/m, r (memory form: implicitly locked)
+		if opc == 0x86 {
+			o.sz = 1
+		}
+		d.modrm(o, 0)
+		if o.sz == 1 {
+			d.byteRegs(o)
+		}
+		rmForm(o, opXchgRR, opXchgRM)
+		d.lockForm(o, opXchgRM)
 	case 0x88, 0x89, 0x8A, 0x8B:
 		if opc&1 == 0 {
 			o.sz = 1
@@ -280,10 +304,13 @@ func (d *decoder) group3(o *op) (known, end bool) {
 		}
 	case 2:
 		rmForm(o, opNotR, opNotM)
+		d.lockForm(o, opLockNotM)
 	case 3:
 		rmForm(o, opNegR, opNegM)
-	default:
-		return false, false
+		d.lockForm(o, opLockNegM)
+	default: // MUL, IMUL, DIV, IDIV
+		o.sub = reg
+		rmForm(o, opMulDivR, opMulDivM)
 	}
 	return true, false
 }
@@ -305,6 +332,7 @@ func (d *decoder) group45(o *op, opc uint8) (known, end bool) {
 		if !o.mem && o.sz >= 4 {
 			o.fn = [2][2]opFn{{opInc64R, opDec64R}, {opInc32R, opDec32R}}[(8-o.sz)/4][r]
 		}
+		d.lockForm(o, opLockIncDecM)
 		return true, false
 	case 2:
 		o.sz = 8
@@ -361,6 +389,56 @@ func (d *decoder) op0F(o *op) (known, end bool) {
 				o.fn = opMovzxM16
 			}
 		}
+	case opc == 0xA3 || opc == 0xAB || opc == 0xB3 || opc == 0xBB: // BT/BTS/BTR/BTC r/m, r
+		d.modrm(o, 0)
+		o.sub = opc >> 3 & 3
+		rmForm(o, opBtRR, opBtMR)
+		if o.sub != 0 {
+			d.lockForm(o, opLockBtMR)
+		}
+	case opc == 0xBA: // BT/BTS/BTR/BTC r/m, imm8
+		d.modrm(o, 1)
+		o.imm = uint64(d.u8())
+		if o.r&7 < 4 {
+			return false, false
+		}
+		o.sub = o.r&7 - 4
+		rmForm(o, opBtRI, opBtMI)
+		if o.sub != 0 {
+			d.lockForm(o, opLockBtMI)
+		}
+	case opc == 0xB8 || opc == 0xBC || opc == 0xBD: // POPCNT, BSF/BSR, TZCNT/LZCNT
+		if opc == 0xB8 && d.rep != 0xF3 {
+			return false, false
+		}
+		d.modrm(o, 0)
+		o.sub = opc & 1
+		switch {
+		case opc == 0xB8:
+			o.sub = 4
+		case d.rep == 0xF3:
+			o.sub += 2
+		}
+		rmForm(o, opBitScanR, opBitScanM)
+	case opc >= 0xC8 && opc <= 0xCF:
+		o.r, o.fn = opc&7|(d.rex&1)<<3, opBswap
+	case opc == 0xB0 || opc == 0xB1 || opc == 0xC0 || opc == 0xC1: // CMPXCHG, XADD
+		if opc&1 == 0 {
+			o.sz = 1
+		}
+		d.modrm(o, 0)
+		if o.sz == 1 {
+			d.byteRegs(o)
+		}
+		if opc < 0xC0 {
+			rmForm(o, opCmpxchgRR, opCmpxchgM)
+			d.lockForm(o, opLockCmpxchgM)
+		} else {
+			rmForm(o, opXaddRR, opXaddM)
+			d.lockForm(o, opLockXaddM)
+		}
+	case opc == 0x38:
+		return d.op0F38(o)
 	case opc == 0x04:
 		o.imm, o.fn, o.ext = uint64(d.u32()), opHyper, true
 		return true, true
@@ -368,7 +446,35 @@ func (d *decoder) op0F(o *op) (known, end bool) {
 		d.modrm(o, 0)
 		o.fn, o.id = opNop, idNop
 	default:
+		return d.decodeSSE(o, opc), false
+	}
+	return true, false
+}
+
+// op0F38 decodes MOVBE and CRC32 (0F 38 F0/F1, sse38); the rest of the map
+// falls back.
+func (d *decoder) op0F38(o *op) (known, end bool) {
+	opc := d.u8()
+	if opc != 0xF0 && opc != 0xF1 {
 		return false, false
+	}
+	d.modrm(o, 0)
+	if d.rep == 0xF2 { // CRC32 r, r/m8 / r/m16/32/64: o.sz is the source size
+		if opc == 0xF0 {
+			o.sz = 1
+			if !o.mem {
+				o.rm, o.rmSh = d.byteReg(o.rm)
+			}
+		}
+		rmForm(o, opCrc32R, opCrc32M)
+		return true, false
+	}
+	if !o.mem || d.rep != 0 { // MOVBE is memory only and takes no F3 (#UD in the reference)
+		return false, false
+	}
+	o.fn = opMovbeRM
+	if opc == 0xF1 {
+		o.fn = opMovbeMR
 	}
 	return true, false
 }

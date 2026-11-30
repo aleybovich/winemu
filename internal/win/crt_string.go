@@ -269,8 +269,11 @@ func init() {
 
 	// ---- memory ----
 	reg(uv, "memcpy", func(e *Emu) uint64 { memMove(e.Mem, e.Arg(0), e.Arg(1), e.Arg(2)); return e.Arg(0) })
+	regGuest(uv, "memcpy", &guestMemmove)
 	reg(uv, "memmove", func(e *Emu) uint64 { memMove(e.Mem, e.Arg(0), e.Arg(1), e.Arg(2)); return e.Arg(0) })
+	regGuest(uv, "memmove", &guestMemmove)
 	reg(uv, "memset", func(e *Emu) uint64 { e.Mem.Fill(e.Arg(0), byte(e.Arg(1)), e.Arg(2)); return e.Arg(0) })
+	regGuest(uv, "memset", &guestMemset)
 	reg(dNt, "RtlMoveMemory", func(e *Emu) uint64 { e.Mem.Move(e.Arg(0), e.Arg(1), e.Arg(2)); return 0 })
 	reg(dNt+","+dK32, "RtlCopyMemory", func(e *Emu) uint64 { e.Mem.Move(e.Arg(0), e.Arg(1), e.Arg(2)); return 0 })
 	reg(dNt+","+dK32, "RtlFillMemory", func(e *Emu) uint64 { e.Mem.Fill(e.Arg(0), byte(e.Arg(2)), e.Arg(1)); return 0 })
@@ -285,23 +288,9 @@ func init() {
 		return n
 	})
 	reg(uv, "memcmp", func(e *Emu) uint64 { return memCmp(e.Mem, e.Arg(0), e.Arg(1), e.Arg(2)) })
-	reg(u, "_memicmp", func(e *Emu) uint64 {
-		n := int(e.Arg(2))
-		a, b := bytes.ToLower(e.Mem.ReadBytes(e.Arg(0), n)), bytes.ToLower(e.Mem.ReadBytes(e.Arg(1), n))
-		return sign(bytes.Compare(a, b))
-	})
-	reg(uv, "memchr", func(e *Emu) uint64 {
-		p, ch, n := e.Arg(0), byte(e.Arg(1)), e.Arg(2)
-		for off := uint64(0); off < n; {
-			k := min(n-off, 4096)
-			b := e.Mem.ReadBytes(p+off, int(k))
-			if i := bytes.IndexByte(b, ch); i >= 0 {
-				return p + off + uint64(i)
-			}
-			off += k
-		}
-		return 0
-	})
+	regGuest(uv, "memcmp", &guestMemcmp)
+	reg(u, "_memicmp", func(e *Emu) uint64 { return cstrCmpFold(e.Mem, e.Arg(0), e.Arg(1), e.Arg(2), false) })
+	reg(uv, "memchr", func(e *Emu) uint64 { return memChr(e.Mem, e.Arg(0), byte(e.Arg(1)), e.Arg(2)) })
 	reg(u, "_memccpy", func(e *Emu) uint64 {
 		d, s, ch, n := e.Arg(0), e.Arg(1), byte(e.Arg(2)), e.Arg(3)
 		for i := uint64(0); i < n; i++ {
@@ -452,36 +441,22 @@ func init() {
 		e.Mem.Write(d+uint64(len(cur)), append(add, 0))
 		return 0
 	})
-	reg(uv, "strcmp", func(e *Emu) uint64 {
-		return sign(bytes.Compare(e.Mem.CStrBytes(e.Arg(0)), e.Mem.CStrBytes(e.Arg(1))))
-	})
-	reg(u, "strcoll", func(e *Emu) uint64 {
-		return sign(bytes.Compare(e.Mem.CStrBytes(e.Arg(0)), e.Mem.CStrBytes(e.Arg(1))))
-	})
-	reg(u, "_strcoll_l", func(e *Emu) uint64 {
-		return sign(bytes.Compare(e.Mem.CStrBytes(e.Arg(0)), e.Mem.CStrBytes(e.Arg(1))))
-	})
-	reg(uv, "strncmp", func(e *Emu) uint64 {
-		n := int(min(e.Arg(2), 1<<31))
-		return sign(bytes.Compare(e.Mem.CStrN(e.Arg(0), n), e.Mem.CStrN(e.Arg(1), n)))
-	})
-	icmp := func(e *Emu) uint64 {
-		return sign(bytes.Compare(bytes.ToLower(e.Mem.CStrBytes(e.Arg(0))), bytes.ToLower(e.Mem.CStrBytes(e.Arg(1)))))
-	}
+	reg(uv, "strcmp", func(e *Emu) uint64 { return cstrCmp(e.Mem, e.Arg(0), e.Arg(1), ^uint64(0)) })
+	reg(u, "strcoll", func(e *Emu) uint64 { return cstrCmp(e.Mem, e.Arg(0), e.Arg(1), ^uint64(0)) })
+	reg(u, "_strcoll_l", func(e *Emu) uint64 { return cstrCmp(e.Mem, e.Arg(0), e.Arg(1), ^uint64(0)) })
+	reg(uv, "strncmp", func(e *Emu) uint64 { return cstrCmp(e.Mem, e.Arg(0), e.Arg(1), min(e.Arg(2), 1<<31)) })
+	regGuest(uv, "strncmp", &guestStrncmp)
+	icmp := func(e *Emu) uint64 { return cstrCmpFold(e.Mem, e.Arg(0), e.Arg(1), ^uint64(0), true) }
 	for _, n := range []string{"_stricmp", "_strcmpi", "stricmp", "strcmpi", "_stricoll", "_stricmp_l", "_stricoll_l"} {
 		reg(u, n, icmp)
 	}
 	nicmp := func(e *Emu) uint64 {
-		n := int(min(e.Arg(2), 1<<31))
-		return sign(bytes.Compare(bytes.ToLower(e.Mem.CStrN(e.Arg(0), n)), bytes.ToLower(e.Mem.CStrN(e.Arg(1), n))))
+		return cstrCmpFold(e.Mem, e.Arg(0), e.Arg(1), min(e.Arg(2), 1<<31), true)
 	}
 	for _, n := range []string{"_strnicmp", "strnicmp", "_strnicoll", "_strnicmp_l"} {
 		reg(u, n, nicmp)
 	}
-	reg(u, "_strncoll", func(e *Emu) uint64 {
-		n := int(min(e.Arg(2), 1<<31))
-		return sign(bytes.Compare(e.Mem.CStrN(e.Arg(0), n), e.Mem.CStrN(e.Arg(1), n)))
-	})
+	reg(u, "_strncoll", func(e *Emu) uint64 { return cstrCmp(e.Mem, e.Arg(0), e.Arg(1), min(e.Arg(2), 1<<31)) })
 	reg(uv, "strchr", func(e *Emu) uint64 { return cstrChr(e.Mem, e.Arg(0), byte(e.Arg(1))) })
 	reg(uv, "strrchr", func(e *Emu) uint64 {
 		p := e.Arg(0)
@@ -495,31 +470,19 @@ func init() {
 		}
 		return 0
 	})
-	reg(uv, "strstr", func(e *Emu) uint64 { return cstrStr(e.Mem, e.Arg(0), e.Mem.CStrBytes(e.Arg(1))) })
+	reg(uv, "strstr", func(e *Emu) uint64 { return cstrStr(e.Mem, e.Arg(0), e.Arg(1)) })
+	// These three read the whole set first, as the C runtime does (it builds a bitmap).
 	reg(u, "strspn", func(e *Emu) uint64 {
-		s, set := e.Mem.CStrBytes(e.Arg(0)), e.Mem.CStrBytes(e.Arg(1))
-		i := 0
-		for i < len(s) && bytes.IndexByte(set, s[i]) >= 0 {
-			i++
-		}
-		return uint64(i)
+		n, _ := cstrSpan(e.Mem, e.Arg(0), e.Mem.CStrBytes(e.Arg(1)), true)
+		return n
 	})
 	reg(u, "strcspn", func(e *Emu) uint64 {
-		s, set := e.Mem.CStrBytes(e.Arg(0)), e.Mem.CStrBytes(e.Arg(1))
-		i := 0
-		for i < len(s) && bytes.IndexByte(set, s[i]) < 0 {
-			i++
-		}
-		return uint64(i)
+		n, _ := cstrSpan(e.Mem, e.Arg(0), e.Mem.CStrBytes(e.Arg(1)), false)
+		return n
 	})
 	reg(u, "strpbrk", func(e *Emu) uint64 {
-		s, set := e.Mem.CStrBytes(e.Arg(0)), e.Mem.CStrBytes(e.Arg(1))
-		if i := bytes.IndexAny(s, string(set)); i >= 0 && len(set) > 0 {
-			for j := 0; j < len(s); j++ {
-				if bytes.IndexByte(set, s[j]) >= 0 {
-					return e.Arg(0) + uint64(j)
-				}
-			}
+		if n, found := cstrSpan(e.Mem, e.Arg(0), e.Mem.CStrBytes(e.Arg(1)), false); found {
+			return e.Arg(0) + n
 		}
 		return 0
 	})
@@ -604,7 +567,7 @@ func init() {
 		return e.Arg(0)
 	})
 	reg(u, "_strnset", func(e *Emu) uint64 {
-		n := min(uint64(len(e.Mem.CStrBytes(e.Arg(0)))), e.Arg(2))
+		n := cstrLenN(e.Mem, e.Arg(0), e.Arg(2))
 		e.Mem.Fill(e.Arg(0), byte(e.Arg(1)), n)
 		return e.Arg(0)
 	})
@@ -642,7 +605,7 @@ func init() {
 	})
 	reg(u, "wcsncpy", func(e *Emu) uint64 {
 		n := e.Arg(2)
-		s := e.Mem.WStrUnits(e.Arg(1))
+		s := wstrUnitsN(e.Mem, e.Arg(1), n)
 		out := make([]uint16, n)
 		copy(out, s)
 		e.Mem.WriteUnits(e.Arg(0), out)
@@ -650,10 +613,7 @@ func init() {
 	})
 	reg(u, "wcsncpy_s", func(e *Emu) uint64 {
 		d, ds, s, n := e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3)
-		src := e.Mem.WStrUnits(s)
-		if uint64(len(src)) > n {
-			src = src[:n]
-		}
+		src := wstrUnitsN(e.Mem, s, n)
 		if uint64(len(src)) >= ds {
 			if n == ^uint64(0) {
 				e.Mem.WriteUnits(d, append(src[:ds-1], 0))
@@ -681,60 +641,32 @@ func init() {
 	})
 	reg(u, "wcsncat", func(e *Emu) uint64 {
 		d := e.Arg(0)
-		s := e.Mem.WStrUnits(e.Arg(1))
-		if uint64(len(s)) > e.Arg(2) {
-			s = s[:e.Arg(2)]
-		}
+		s := wstrUnitsN(e.Mem, e.Arg(1), e.Arg(2))
 		e.Mem.WriteUnits(d+2*e.wlen(d), append(s, 0))
 		return d
 	})
 	reg(u, "wcsncat_s", func(e *Emu) uint64 {
 		d, ds := e.Arg(0), e.Arg(1)
 		l := e.wlen(d)
-		s := e.Mem.WStrUnits(e.Arg(2))
-		if uint64(len(s)) > e.Arg(3) {
-			s = s[:e.Arg(3)]
-		}
+		s := wstrUnitsN(e.Mem, e.Arg(2), e.Arg(3))
 		if l+uint64(len(s)) >= ds {
 			return erange
 		}
 		e.Mem.WriteUnits(d+2*l, append(s, 0))
 		return 0
 	})
-	wcmp := func(a, b []uint16, fold bool) uint64 {
-		for i := 0; ; i++ {
-			var x, y uint16
-			if i < len(a) {
-				x = a[i]
-			}
-			if i < len(b) {
-				y = b[i]
-			}
-			if fold {
-				x, y = lowerW(x), lowerW(y)
-			}
-			if x != y || x == 0 {
-				return sign(int(x) - int(y))
-			}
-		}
+	wcmp := func(fold bool) Fn {
+		return func(e *Emu) uint64 { return wstrCmp(e.Mem, e.Arg(0), e.Arg(1), ^uint64(0), fold) }
 	}
-	reg(u, "wcscmp", func(e *Emu) uint64 { return wcmp(e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1)), false) })
-	reg(u, "wcscoll", func(e *Emu) uint64 { return wcmp(e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1)), false) })
-	reg(u, "_wcscoll_l", func(e *Emu) uint64 { return wcmp(e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1)), false) })
+	for _, n := range []string{"wcscmp", "wcscoll", "_wcscoll_l"} {
+		reg(u, n, wcmp(false))
+	}
 	for _, n := range []string{"_wcsicmp", "_wcsicoll", "_wcsicmp_l", "wcsicmp", "_wcsicoll_l"} {
-		reg(u, n, func(e *Emu) uint64 { return wcmp(e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1)), true) })
+		reg(u, n, wcmp(true))
 	}
 	wncmp := func(fold bool) Fn {
 		return func(e *Emu) uint64 {
-			a, b := e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1))
-			n := int(min(e.Arg(2), 1<<31))
-			if len(a) > n {
-				a = a[:n]
-			}
-			if len(b) > n {
-				b = b[:n]
-			}
-			return wcmp(a, b, fold)
+			return wstrCmp(e.Mem, e.Arg(0), e.Arg(1), min(e.Arg(2), 1<<31), fold)
 		}
 	}
 	reg(u, "wcsncmp", wncmp(false))
@@ -771,55 +703,18 @@ func init() {
 			p += 2
 		}
 	})
-	reg(uv, "wcsstr", func(e *Emu) uint64 {
-		h, n := e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1))
-		if len(n) == 0 {
-			return e.Arg(0)
-		}
-		for i := 0; i+len(n) <= len(h); i++ {
-			ok := true
-			for j := range n {
-				if h[i+j] != n[j] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return e.Arg(0) + 2*uint64(i)
-			}
-		}
-		return 0
-	})
-	inSet := func(set []uint16, x uint16) bool {
-		for _, s := range set {
-			if s == x {
-				return true
-			}
-		}
-		return false
-	}
+	reg(uv, "wcsstr", func(e *Emu) uint64 { return wstrStr(e.Mem, e.Arg(0), e.Arg(1)) })
 	reg(u, "wcsspn", func(e *Emu) uint64 {
-		s, set := e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1))
-		i := 0
-		for i < len(s) && inSet(set, s[i]) {
-			i++
-		}
-		return uint64(i)
+		n, _ := wstrSpan(e.Mem, e.Arg(0), e.Arg(1), true)
+		return n
 	})
 	reg(u, "wcscspn", func(e *Emu) uint64 {
-		s, set := e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1))
-		i := 0
-		for i < len(s) && !inSet(set, s[i]) {
-			i++
-		}
-		return uint64(i)
+		n, _ := wstrSpan(e.Mem, e.Arg(0), e.Arg(1), false)
+		return n
 	})
 	reg(u, "wcspbrk", func(e *Emu) uint64 {
-		s, set := e.Mem.WStrUnits(e.Arg(0)), e.Mem.WStrUnits(e.Arg(1))
-		for i := range s {
-			if inSet(set, s[i]) {
-				return e.Arg(0) + 2*uint64(i)
-			}
+		if n, found := wstrSpan(e.Mem, e.Arg(0), e.Arg(1), false); found {
+			return e.Arg(0) + 2*n
 		}
 		return 0
 	})
@@ -831,8 +726,7 @@ func init() {
 				return 0
 			}
 		}
-		d := m.WStrUnits(delim)
-		for m.R16(s) != 0 && inSet(d, m.R16(s)) {
+		for m.R16(s) != 0 && wstrHas(m, delim, m.R16(s)) {
 			s += 2
 		}
 		if m.R16(s) == 0 {
@@ -840,7 +734,7 @@ func init() {
 			return 0
 		}
 		tok := s
-		for m.R16(s) != 0 && !inSet(d, m.R16(s)) {
+		for m.R16(s) != 0 && !wstrHas(m, delim, m.R16(s)) {
 			s += 2
 		}
 		if m.R16(s) != 0 {

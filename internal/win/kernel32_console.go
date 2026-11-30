@@ -558,7 +558,7 @@ func init() {
 	reg(k, "SetConsoleActiveScreenBuffer", retTrue)
 	reg(k, "CreateConsoleScreenBuffer", func(e *Emu) uint64 {
 		fo := *e.fileObj(stdOutputHandle)
-		fo.refs = 0
+		fo.refs, fo.fdc = 0, nil // the copy shares f: never park it
 		return e.handles.add(&fo)
 	})
 	reg(k, "GetCurrentConsoleFont", func(e *Emu) uint64 { e.Mem.W32(e.Arg(2), 0); e.Mem.W32(e.Arg(2)+4, 0x100008); return 1 })

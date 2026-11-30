@@ -134,6 +134,8 @@ func (c *CRT) errnoAddr() uint64 {
 	t := c.e.Cur
 	if t.crtErrno == 0 {
 		t.crtErrno = c.e.heapAllocRaw(16)
+		// mirror for the guest-code _errno (guestcrt.go)
+		c.e.Mem.W64(t.TEB+tebCrtErrno, t.crtErrno)
 	}
 	return t.crtErrno
 }
@@ -661,6 +663,7 @@ func init() {
 
 	// errno
 	reg(u, "_errno", func(e *Emu) uint64 { return e.crt.errnoAddr() })
+	regGuest(u, "_errno", &guestErrno)
 	reg(u, "__doserrno", func(e *Emu) uint64 {
 		id := e.Cur.ID
 		a := e.crt.doserr[id]

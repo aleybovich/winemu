@@ -306,10 +306,7 @@ func init() {
 		if n <= 0 {
 			return e.Arg(0)
 		}
-		u := e.Mem.WStrUnits(e.Arg(1))
-		if len(u) > n-1 {
-			u = u[:n-1]
-		}
+		u := wstrUnitsN(e.Mem, e.Arg(1), uint64(n-1))
 		e.Mem.WriteUnits(e.Arg(0), append(u, 0))
 		return e.Arg(0)
 	})
@@ -325,16 +322,23 @@ func init() {
 	})
 	lcmp := func(fold, wide bool) Fn {
 		return func(e *Emu) uint64 {
-			var a, b string
-			if wide {
-				a, b = e.WStr(e.Arg(0)), e.WStr(e.Arg(1))
-			} else {
-				a, b = e.CStr(e.Arg(0)), e.CStr(e.Arg(1))
+			a, b := e.Arg(0), e.Arg(1)
+			if a == 0 || b == 0 { // NULL is the empty string
+				has := func(p uint64) int {
+					if wide {
+						return boolInt(p != 0 && e.Mem.R16(p) != 0)
+					}
+					return boolInt(p != 0 && e.Mem.R8(p) != 0)
+				}
+				return sign(has(a) - has(b))
 			}
-			if fold {
-				a, b = strings.ToLower(a), strings.ToLower(b)
+			switch {
+			case wide:
+				return wstrCmpChars(e.Mem, a, b, fold)
+			case fold:
+				return cstrCmpFold(e.Mem, a, b, ^uint64(0), true)
 			}
-			return sign(strings.Compare(a, b))
+			return cstrCmp(e.Mem, a, b, ^uint64(0))
 		}
 	}
 	reg(k, "lstrcmpA", lcmp(false, false))
