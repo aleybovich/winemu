@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -25,6 +26,7 @@ type cfile struct {
 	appendM  bool
 	std      int // 1..3 for stdin/out/err
 	rbuf     []byte
+	raw      []byte // read from the descriptor, line ends not translated yet
 	wbuf     []byte
 	unget    []byte
 	eof, err bool
@@ -64,7 +66,25 @@ func (c *CRT) readFd(fd int, n int) ([]byte, error) {
 		return nil, os.ErrInvalid
 	}
 	buf := make([]byte, n)
-	got, err := c.e.fileRead(fo, buf)
+	got, err := 0, error(nil)
+	if fo.in != nil {
+		c.e.crt.flushStd()
+		b, herr, parked := c.e.hostFileRead(fo, n, 0)
+		if parked {
+			panic(streamBlocked{c})
+		}
+		if herr == errCtrlAbort { // the CRT sees no data: end-of-file
+			herr = io.EOF
+		}
+		return b, herr
+	}
+	if c.e.ioCancelled() {
+		return nil, errIOAborted
+	}
+	if c.e.blockOnEmptyPipe(fo, 0) {
+		panic(streamBlocked{c})
+	}
+	got, err = c.e.fileRead(fo, buf)
 	if err == io.ErrClosedPipe { // the CRT reports a closed write end as end-of-file
 		err = io.EOF
 	}
@@ -204,22 +224,28 @@ func (c *CRT) fill(f *cfile) bool {
 		f.err = true
 		return false
 	}
-	b, err := c.readFd(f.fd, 4096)
-	if len(b) == 0 {
-		if err != nil && err != io.EOF {
-			f.err = true
-		} else {
-			f.eof = true
+	// readFd does not return when the thread must wait: f.raw keeps what was
+	// read before that
+	if len(f.raw) == 0 {
+		b, err := c.readFd(f.fd, 4096)
+		if len(b) == 0 {
+			if err != nil && err != io.EOF {
+				f.err = true
+			} else {
+				f.eof = true
+			}
+			return false
 		}
-		return false
+		f.raw = b
 	}
+	if n := len(f.raw); f.text && f.raw[n-1] == '\r' {
+		nb, _ := c.readFd(f.fd, 1)
+		f.raw = append(f.raw[:n:n], nb...)
+	}
+	b := f.raw
+	f.raw = nil
 	if f.text {
 		// strip CR before LF
-		if b[len(b)-1] == '\r' {
-			if nb, _ := c.readFd(f.fd, 1); len(nb) > 0 {
-				b = append(b, nb...)
-			}
-		}
 		out := b[:0]
 		for i := 0; i < len(b); i++ {
 			if b[i] == '\r' && i+1 < len(b) && b[i+1] == '\n' {
@@ -233,7 +259,49 @@ func (c *CRT) fill(f *cfile) bool {
 		b = out
 	}
 	f.rbuf = append(f.rbuf, b...)
+	if c.marked(f) {
+		c.mark.filled = append(c.mark.filled, b...)
+	}
 	return true
+}
+
+// A CRT stream function that runs out of input gives up the call with
+// streamBlocked (callHLE): the thread waits and the call is re-executed. A
+// function that consumes more than one byte marks the stream first, so that
+// what it consumed is put back.
+type streamBlocked struct{ c *CRT }
+
+// streamMark is the state of a stream at the beginning of an API call (call
+// number api of thread t).
+type streamMark struct {
+	f           *cfile
+	t           *Thread
+	api         uint64
+	rbuf, unget []byte
+	filled      []byte // what fill added to rbuf since
+	eof, err    bool
+}
+
+// marked reports whether the current call marked f.
+func (c *CRT) marked(f *cfile) bool {
+	t := c.e.Cur
+	return c.mark.f == f && c.mark.t == t && c.mark.api == t.apiN
+}
+
+func (c *CRT) markStream(f *cfile) {
+	if f != nil && !c.marked(f) {
+		t := c.e.Cur
+		c.mark = streamMark{f: f, t: t, api: t.apiN, rbuf: f.rbuf, unget: slices.Clone(f.unget), eof: f.eof, err: f.err}
+	}
+}
+
+// blocked ends a call that must wait for input.
+func (b streamBlocked) blocked() {
+	if m := &b.c.mark; m.f != nil && b.c.marked(m.f) {
+		m.f.rbuf = append(slices.Clone(m.rbuf), m.filled...)
+		m.f.unget, m.f.eof, m.f.err = m.unget, m.eof, m.err
+	}
+	b.c.mark = streamMark{}
 }
 
 func (c *CRT) getc(f *cfile) int {
@@ -267,6 +335,7 @@ func (c *CRT) ungetc(f *cfile, ch int) int {
 
 // getwc reads a UTF-8 encoded character from a text stream as UTF-16 (BMP).
 func (c *CRT) getwc(f *cfile) (rune, bool) {
+	c.markStream(f)
 	b0 := c.getc(f)
 	if b0 < 0 {
 		return 0, false
@@ -371,29 +440,122 @@ done:
 	return
 }
 
-func (c *CRT) fopen(name, mode string) (uint64, int) {
+// binaryDefault reports whether _fmode makes files binary that are opened
+// without "t" / "b" or _O_TEXT / _O_BINARY.
+func (c *CRT) binaryDefault() bool { return c.e.Mem.R32(c.fmode)&0x8000 != 0 }
+
+// crtLocking is _locking(fd, mode, nbytes): locks of nbytes at the current
+// position; LK_LOCK and LK_RLCK try for about ten seconds.
+func (e *Emu) crtLocking() uint64 {
+	c := e.crt
+	fail := func(en int) uint64 {
+		e.endWaitIf()
+		c.setErrno(en)
+		return ^uint64(0)
+	}
+	ent := c.fds[int(e.ArgI(0))]
+	if ent == nil {
+		return fail(ebadf)
+	}
+	fo := e.fileObj(ent.h)
+	if fo == nil || fo.f == nil || fo.fcb == nil || int32(e.Arg32(2)) < 0 {
+		return fail(einval)
+	}
+	pos, err := fo.f.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return fail(einval)
+	}
+	off, end := uint64(pos), uint64(pos)+uint64(e.Arg32(2))
+	switch mode := e.Arg32(1); mode {
+	case 0: // LK_UNLCK
+		if !fo.unlock(e.proc, off, end) {
+			return fail(eacces)
+		}
+		e.k.notify()
+		return 0
+	case 1, 3, 2, 4: // LK_LOCK, LK_RLCK, LK_NBLCK, LK_NBRLCK
+		timedOut := e.inWait() && e.Cur.waitTimedOut
+		if fo.tryLock(e.proc, off, end, true, true) {
+			e.endWaitIf()
+			return 0
+		}
+		switch {
+		case mode == 2 || mode == 4:
+			return fail(eacces)
+		case timedOut:
+			return fail(36) // EDEADLOCK
+		}
+		e.block(func() bool { return fo.tryLock(e.proc, off, end, true, false) }, 10000)
+		return 0
+	}
+	return fail(einval)
+}
+
+// CRT sharing flags
+const (
+	shDenyRW = 0x10
+	shDenyWR = 0x20
+	shDenyRD = 0x30
+	shDenyNO = 0x40
+	shSecure = 0x80
+)
+
+// crtShare is the share mode of a CRT open with a _SH_* flag.
+func crtShare(shflag uint32, write bool) uint32 {
+	switch shflag {
+	case shDenyRW:
+		return 0
+	case shDenyWR:
+		return fileShareRead
+	case shDenyRD:
+		return fileShareWrite
+	case shSecure: // shared reading only
+		if write {
+			return 0
+		}
+		return fileShareRead
+	}
+	return fileShareRead | fileShareWrite
+}
+
+func (c *CRT) fopen(name, mode string) (uint64, int) { return c.fopenShared(name, mode, shDenyNO) }
+
+func (c *CRT) fopenShared(name, mode string, shflag uint32) (uint64, int) {
 	flag, read, write, app, text, ok := parseMode(strings.TrimSpace(mode))
 	if !ok {
 		return 0, einval
 	}
+	if spec, _, _ := strings.Cut(mode, ","); text && !strings.Contains(spec, "t") {
+		text = !c.binaryDefault()
+	}
 	e := c.e
-	var h uint64
-	if dev := deviceName(name); dev != "" {
-		access := uint32(genericRead)
-		if write {
-			access = genericWrite
-		}
-		h = e.createFile(name, access, 3, 0)
-	} else {
-		host := e.fs.toHost(name)
-		if st, err := os.Stat(host); err == nil && st.IsDir() {
-			return 0, eacces
-		}
-		f, err := os.OpenFile(host, flag, 0o644)
-		if err != nil {
-			return 0, errnoOf(err)
-		}
-		h = e.handles.add(&fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, reg: hostRegular(f)})
+	if deviceName(name) != "" {
+		flag &^= os.O_CREATE | os.O_TRUNC | os.O_EXCL
+	} else if st, err := os.Stat(e.fs.toHost(name)); err == nil && st.IsDir() {
+		return 0, eacces
+	}
+	access := uint32(0)
+	if read {
+		access |= genericRead
+	}
+	switch {
+	case app:
+		access |= fileAppendData
+	case write:
+		access |= genericWrite
+	}
+	disp := uint32(3) // OPEN_EXISTING
+	switch {
+	case flag&os.O_EXCL != 0 && flag&os.O_CREATE != 0:
+		disp = 1
+	case flag&os.O_TRUNC != 0:
+		disp = 2
+	case flag&os.O_CREATE != 0:
+		disp = 4
+	}
+	h := e.createFile(name, access, crtShare(shflag, write), disp, 0)
+	if h == invalidHandle || h == 0 {
+		return 0, errnoFromWin(e.LastError())
 	}
 	fd := c.newFd(h, text, app, name)
 	return c.newStream(fd, read, write, app, text), 0
@@ -428,8 +590,50 @@ func (c *CRT) fclose(p uint64) int {
 	return 0
 }
 
+// fread reads total bytes from a stream, fewer at the end of the file.
+func (c *CRT) fread(f *cfile, total uint64) []byte {
+	// a call that must wait for input goes on where it stopped
+	t := c.e.Cur
+	out := t.fread
+	if t.fread = nil; !c.e.inWait() || out == nil {
+		out = make([]byte, 0, min(total, 1<<20))
+	}
+	for uint64(len(out)) < total {
+		if nu := len(f.unget); nu > 0 {
+			out = append(out, f.unget[nu-1])
+			f.unget = f.unget[:nu-1]
+			continue
+		}
+		if len(f.rbuf) == 0 {
+			if !f.text && total-uint64(len(out)) >= 65536 && len(f.wbuf) == 0 {
+				// large binary read: bypass buffer
+				t.fread = out
+				b, _ := c.readFd(f.fd, int(total-uint64(len(out))))
+				t.fread = nil
+				if len(b) == 0 {
+					f.eof = true
+					break
+				}
+				out = append(out, b...)
+				continue
+			}
+			t.fread = out
+			ok := c.fill(f)
+			t.fread = nil
+			if !ok {
+				break
+			}
+		}
+		k := min(uint64(len(f.rbuf)), total-uint64(len(out)))
+		out = append(out, f.rbuf[:k]...)
+		f.rbuf = f.rbuf[k:]
+	}
+	return out
+}
+
 // fgets reads a line of at most n-1 bytes.
 func (c *CRT) fgets(f *cfile, n int) ([]byte, bool) {
+	c.markStream(f)
 	var out []byte
 	for len(out) < n-1 {
 		ch := c.getc(f)
@@ -849,21 +1053,21 @@ func init() {
 		return p
 	})
 	reg(u, "_fsopen", func(e *Emu) uint64 {
-		p, en := c(e).fopen(e.CStr(e.Arg(0)), e.CStr(e.Arg(1)))
+		p, en := c(e).fopenShared(e.CStr(e.Arg(0)), e.CStr(e.Arg(1)), e.Arg32(2))
 		if p == 0 {
 			c(e).setErrno(en)
 		}
 		return p
 	})
 	reg(u, "_wfsopen", func(e *Emu) uint64 {
-		p, en := c(e).fopen(e.WStr(e.Arg(0)), e.WStr(e.Arg(1)))
+		p, en := c(e).fopenShared(e.WStr(e.Arg(0)), e.WStr(e.Arg(1)), e.Arg32(2))
 		if p == 0 {
 			c(e).setErrno(en)
 		}
 		return p
 	})
 	reg(u, "fopen_s", func(e *Emu) uint64 {
-		p, en := c(e).fopen(e.CStr(e.Arg(1)), e.CStr(e.Arg(2)))
+		p, en := c(e).fopenShared(e.CStr(e.Arg(1)), e.CStr(e.Arg(2)), shSecure)
 		e.Mem.W64(e.Arg(0), p)
 		if p == 0 {
 			c(e).setErrno(en)
@@ -872,7 +1076,7 @@ func init() {
 		return 0
 	})
 	reg(u, "_wfopen_s", func(e *Emu) uint64 {
-		p, en := c(e).fopen(e.WStr(e.Arg(1)), e.WStr(e.Arg(2)))
+		p, en := c(e).fopenShared(e.WStr(e.Arg(1)), e.WStr(e.Arg(2)), shSecure)
 		e.Mem.W64(e.Arg(0), p)
 		if p == 0 {
 			c(e).setErrno(en)
@@ -908,6 +1112,9 @@ func init() {
 		nf.std = f.std
 		if f.std != 0 {
 			// redirect standard descriptor
+			if old := cc.fds[f.fd]; old != nil && !slices.Contains(stdSlots[:], old.h) {
+				e.handles.close(old.h) // an earlier redirection
+			}
 			cc.fds[f.fd] = cc.fds[nf.fd]
 			delete(cc.fds, nf.fd)
 			nf.fd = f.fd
@@ -986,33 +1193,7 @@ func init() {
 		if f == nil || total == 0 {
 			return 0
 		}
-		cc := c(e)
-		out := make([]byte, 0, min(total, 1<<20))
-		for uint64(len(out)) < total {
-			if nu := len(f.unget); nu > 0 {
-				out = append(out, f.unget[nu-1])
-				f.unget = f.unget[:nu-1]
-				continue
-			}
-			if len(f.rbuf) == 0 {
-				if !f.text && total-uint64(len(out)) >= 65536 && len(f.wbuf) == 0 {
-					// large binary read: bypass buffer
-					b, _ := cc.readFd(f.fd, int(total-uint64(len(out))))
-					if len(b) == 0 {
-						f.eof = true
-						break
-					}
-					out = append(out, b...)
-					continue
-				}
-				if !cc.fill(f) {
-					break
-				}
-			}
-			k := min(uint64(len(f.rbuf)), total-uint64(len(out)))
-			out = append(out, f.rbuf[:k]...)
-			f.rbuf = f.rbuf[k:]
-		}
+		out := c(e).fread(f, total)
 		e.Mem.Write(buf, out)
 		return uint64(len(out)) / size
 	}
@@ -1020,8 +1201,6 @@ func init() {
 	reg(u, "_fread_nolock", fread)
 	reg(u, "fread_s", func(e *Emu) uint64 {
 		// (buf, bufsize, elemsize, count, stream)
-		c := e.Cur.CPU
-		_ = c
 		buf, bs, size, n, stream := e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4)
 		if size*n > bs {
 			n = bs / size
@@ -1030,15 +1209,10 @@ func init() {
 		if f == nil {
 			return 0
 		}
-		total := size * n
-		var out []byte
-		for uint64(len(out)) < total {
-			ch := e.crt.getc(f)
-			if ch < 0 {
-				break
-			}
-			out = append(out, byte(ch))
+		if size == 0 || n == 0 {
+			return 0
 		}
+		out := e.crt.fread(f, size*n)
 		e.Mem.Write(buf, out)
 		return uint64(len(out)) / size
 	})
@@ -1404,6 +1578,13 @@ func init() {
 	})
 	reg(u, "tmpnam_s", func(e *Emu) uint64 { e.Mem.WriteCStr(e.Arg(0), tmpnam(e)); return 0 })
 	reg(u, "_wtmpnam", func(e *Emu) uint64 { return e.allocWStr(tmpnam(e)) })
+	reg(u, "_wtempnam", func(e *Emu) uint64 {
+		dir := e.strArg(0, true)
+		if dir == "" {
+			dir = e.fs.tempDir()
+		}
+		return e.allocWStr(strings.TrimRight(dir, `\/`) + `\` + e.strArg(1, true) + itoa(int64(e.proc.pid)) + itoa(int64(len(c(e).files))))
+	})
 	reg(u, "_tempnam", func(e *Emu) uint64 {
 		dir := e.CStr(e.Arg(0))
 		if dir == "" {
@@ -1413,7 +1594,7 @@ func init() {
 	})
 
 	// ---- low level io ----
-	open := func(e *Emu, name string, oflag uint32, pmode uint32) uint64 {
+	open := func(e *Emu, name string, oflag, shflag, pmode uint32) uint64 {
 		cc := c(e)
 		access := uint32(0)
 		switch oflag & 3 {
@@ -1439,13 +1620,13 @@ func init() {
 		if oflag&0x100 != 0 && pmode&0x80 == 0 && pmode != 0 {
 			flags = attrReadonly
 		}
-		h := e.createFile(name, access, disp, flags)
+		h := e.createFile(name, access, crtShare(shflag, oflag&3 != 0), disp, flags)
 		if h == invalidHandle {
 			cc.setErrno(errnoFromWin(e.LastError()))
 			return ^uint64(0)
 		}
-		text := oflag&0x8000 == 0 // _O_BINARY
-		if oflag&0x4000 != 0 {    // _O_TEXT
+		text := oflag&0x8000 == 0 && !cc.binaryDefault() // _O_BINARY
+		if oflag&0x4000 != 0 {                           // _O_TEXT
 			text = true
 		}
 		if fo := e.fileObj(h); fo != nil && oflag&0x40 != 0 { // _O_TEMPORARY
@@ -1453,12 +1634,12 @@ func init() {
 		}
 		return uint64(cc.newFd(h, text, oflag&8 != 0, name))
 	}
-	reg(u, "_open", func(e *Emu) uint64 { return open(e, e.CStr(e.Arg(0)), e.Arg32(1), e.Arg32(2)) })
-	reg(u, "_wopen", func(e *Emu) uint64 { return open(e, e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(2)) })
-	reg(u, "_sopen", func(e *Emu) uint64 { return open(e, e.CStr(e.Arg(0)), e.Arg32(1), e.Arg32(3)) })
-	reg(u, "_wsopen", func(e *Emu) uint64 { return open(e, e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(3)) })
+	reg(u, "_open", func(e *Emu) uint64 { return open(e, e.CStr(e.Arg(0)), e.Arg32(1), shDenyNO, e.Arg32(2)) })
+	reg(u, "_wopen", func(e *Emu) uint64 { return open(e, e.WStr(e.Arg(0)), e.Arg32(1), shDenyNO, e.Arg32(2)) })
+	reg(u, "_sopen", func(e *Emu) uint64 { return open(e, e.CStr(e.Arg(0)), e.Arg32(1), e.Arg32(2), e.Arg32(3)) })
+	reg(u, "_wsopen", func(e *Emu) uint64 { return open(e, e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(2), e.Arg32(3)) })
 	reg(u, "_sopen_s", func(e *Emu) uint64 {
-		r := open(e, e.CStr(e.Arg(1)), e.Arg32(2), e.Arg32(4))
+		r := open(e, e.CStr(e.Arg(1)), e.Arg32(2), e.Arg32(3), e.Arg32(4))
 		e.Mem.W32(e.Arg(0), uint32(r))
 		if int32(r) < 0 {
 			return uint64(e.Mem.R32(c(e).errnoAddr()))
@@ -1466,7 +1647,7 @@ func init() {
 		return 0
 	})
 	reg(u, "_wsopen_s", func(e *Emu) uint64 {
-		r := open(e, e.WStr(e.Arg(1)), e.Arg32(2), e.Arg32(4))
+		r := open(e, e.WStr(e.Arg(1)), e.Arg32(2), e.Arg32(3), e.Arg32(4))
 		e.Mem.W32(e.Arg(0), uint32(r))
 		if int32(r) < 0 {
 			return uint64(e.Mem.R32(c(e).errnoAddr()))
@@ -1474,7 +1655,7 @@ func init() {
 		return 0
 	})
 	reg(u, "_sopen_dispatch", func(e *Emu) uint64 {
-		r := open(e, e.CStr(e.Arg(0)), e.Arg32(1), e.Arg32(3))
+		r := open(e, e.CStr(e.Arg(0)), e.Arg32(1), e.Arg32(2), e.Arg32(3))
 		e.Mem.W32(e.Arg(4), uint32(r))
 		if int32(r) < 0 {
 			return uint64(e.Mem.R32(c(e).errnoAddr()))
@@ -1482,14 +1663,14 @@ func init() {
 		return 0
 	})
 	reg(u, "_wsopen_dispatch", func(e *Emu) uint64 {
-		r := open(e, e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(3))
+		r := open(e, e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(2), e.Arg32(3))
 		e.Mem.W32(e.Arg(4), uint32(r))
 		if int32(r) < 0 {
 			return uint64(e.Mem.R32(c(e).errnoAddr()))
 		}
 		return 0
 	})
-	reg(u, "_creat", func(e *Emu) uint64 { return open(e, e.CStr(e.Arg(0)), 0x301, e.Arg32(1)) })
+	reg(u, "_creat", func(e *Emu) uint64 { return open(e, e.CStr(e.Arg(0)), 0x301, shDenyNO, e.Arg32(1)) })
 	reg(u, "_close", func(e *Emu) uint64 {
 		if !c(e).closeFd(int(e.ArgI(0))) {
 			c(e).setErrno(ebadf)
@@ -1507,9 +1688,6 @@ func init() {
 		}
 		if fd == 0 {
 			cc.flushStd()
-		}
-		if _, fo := cc.fdObj(fd); fo != nil && e.blockOnEmptyPipe(fo) {
-			return 0
 		}
 		b, err := cc.readFd(fd, int(e.Arg32(2)))
 		if err != nil && err != io.EOF && len(b) == 0 {
@@ -1694,44 +1872,50 @@ func init() {
 		e.Mem.W32(e.Arg(0)+4, uint32(c(e).newFd(w, text, false, "")))
 		return 0
 	})
-	reg(u, "_locking", retZero)
+	reg(u, "_locking", func(e *Emu) uint64 { return e.crtLocking() })
 	reg(u, "_umask", ret(0o22))
 	reg(u, "_umask_s", func(e *Emu) uint64 { e.Mem.W32(e.Arg(1), 0o22); return 0 })
 
 	// ---- conio ----
-	reg(u, "_getch", func(e *Emu) uint64 {
+	getch := func(e *Emu, wide, echo bool) uint64 {
 		c(e).flushStd()
-		r, ok := e.con.getch()
-		if !ok {
+		ch, code, ok, parked := e.con.getch()
+		switch {
+		case parked:
+			return 0
+		case !ok && wide:
 			return 0xFFFF
+		case !ok:
+			return ^uint64(0)
+		case !wide && ch > 0x7F && !code:
+			b := []byte(string(rune(ch))) // the bytes, one call each
+			ch = uint16(b[0])
+			for _, x := range b[1:] {
+				e.con.pushback = append(e.con.pushback, uint16(x))
+			}
 		}
-		return uint64(r)
-	})
-	reg(u, "_getwch", func(e *Emu) uint64 {
-		c(e).flushStd()
-		r, ok := e.con.getch()
-		if !ok {
-			return 0xFFFF
+		switch {
+		case echo && wide:
+			c(e).writeStd(1, []byte(string(rune(ch))))
+		case echo:
+			c(e).writeStd(1, []byte{byte(ch)})
 		}
-		return uint64(r)
+		return uint64(ch)
+	}
+	for _, sfx := range []string{"", "_nolock"} {
+		reg(u, "_getch"+sfx, func(e *Emu) uint64 { return getch(e, false, false) })
+		reg(u, "_getche"+sfx, func(e *Emu) uint64 { return getch(e, false, true) })
+		reg(u, "_getwch"+sfx, func(e *Emu) uint64 { return getch(e, true, false) })
+		reg(u, "_getwche"+sfx, func(e *Emu) uint64 { return getch(e, true, true) })
+	}
+	reg(u, "_ungetch", func(e *Emu) uint64 {
+		e.con.pushback = append([]uint16{uint16(e.Arg32(0))}, e.con.pushback...)
+		return e.Arg(0)
 	})
-	reg(u, "_getche", func(e *Emu) uint64 {
-		c(e).flushStd()
-		r, ok := e.con.getch()
-		if !ok {
-			return 0xFFFF
-		}
-		c(e).writeStd(1, []byte(string(r)))
-		return uint64(r)
+	reg(u, "_ungetwch", func(e *Emu) uint64 {
+		e.con.pushback = append([]uint16{uint16(e.Arg32(0))}, e.con.pushback...)
+		return e.Arg(0)
 	})
-	reg(u, "_getch_nolock", func(e *Emu) uint64 {
-		r, ok := e.con.getch()
-		if !ok {
-			return 0xFFFF
-		}
-		return uint64(r)
-	})
-	reg(u, "_ungetch", func(e *Emu) uint64 { e.con.pushback = append(e.con.pushback, rune(e.Arg32(0))); return e.Arg(0) })
 	reg(u, "_kbhit", func(e *Emu) uint64 { c(e).flushStd(); return b2u(e.con.kbhit()) })
 	reg(u, "_putch", func(e *Emu) uint64 {
 		c(e).flushStd()
@@ -1860,15 +2044,8 @@ func init() {
 	reg(u, "_chmod", func(e *Emu) uint64 { return chmod(e, e.CStr(e.Arg(0)), e.Arg32(1)) })
 	reg(u, "_wchmod", func(e *Emu) uint64 { return chmod(e, e.WStr(e.Arg(0)), e.Arg32(1)) })
 	unlink := func(e *Emu, name string) uint64 {
-		host := e.fs.toHost(name)
-		st, err := os.Lstat(host)
-		if err == nil && st.IsDir() {
-			c(e).setErrno(eacces)
-			return ^uint64(0)
-		}
-		hostFdc.forget(host)
-		if err := os.Remove(host); err != nil {
-			c(e).setErrno(errnoOf(err))
+		if code := e.deleteFile(e.fs.toHost(name)); code != 0 {
+			c(e).setErrno(errnoFromWin(code))
 			return ^uint64(0)
 		}
 		return 0
@@ -1880,6 +2057,10 @@ func init() {
 	rename := func(e *Emu, a, b string) uint64 {
 		ha, hb := e.fs.toHost(a), e.fs.toHost(b)
 		if _, err := os.Lstat(hb); err == nil {
+			c(e).setErrno(eacces)
+			return ^uint64(0)
+		}
+		if e.k.files.check(ha, accessDelete, fileShareAll) {
 			c(e).setErrno(eacces)
 			return ^uint64(0)
 		}

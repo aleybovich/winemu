@@ -29,6 +29,7 @@ func (e *Emu) Run(exeHost string, args []string) (code int, err error) {
 	}
 	code, err = e.runProcess()
 	e.k.endSession(1, 2*time.Second)
+	e.k.restoreTerminal()
 	return code, err
 }
 
@@ -45,8 +46,8 @@ func parseExe(abs string) ([]byte, *pe.File, error) {
 	if f.IsDLL() {
 		return nil, nil, errors.New("cannot run a DLL")
 	}
-	if f.Dirs[14].Size != 0 {
-		return nil, nil, errors.New(".NET (managed) executables are not supported; only native x64 programs")
+	if f.Dirs[pe.DirCLR].VA != 0 {
+		return nil, nil, fmt.Errorf("%s: %w", filepath.Base(abs), pe.ErrManaged)
 	}
 	return data, f, nil
 }
@@ -100,6 +101,7 @@ func (e *Emu) setupProcess(exeHost string, args []string, stack uint64) (*Thread
 		return nil, err
 	}
 	e.exeWin = e.fs.toWin(exeHost)
+	e.proc.setImage(e.exeWin)
 	e.args = append([]string{e.exeWin}, args...)
 	e.cmdLine = buildCmdLine(e.args)
 	if e.Opt.CmdLine != "" {
@@ -172,6 +174,7 @@ func (e *Emu) runProcess() (code int, err error) {
 		}
 		e.crt.flushAll()
 		e.con.restore()
+		e.con.in.release(e)
 		if os.Getenv("WINEMU_STATS") != "" {
 			var n uint64
 			for _, t := range e.threads {
@@ -200,6 +203,7 @@ func (e *Emu) endProcess(code uint32) {
 			t.exited, t.exitCode = true, code
 			t.gone.Store(true)
 		}
+		t.dropHostRead()
 	}
 	e.unmapAllViews()
 	e.handles.closeAll()
@@ -217,13 +221,7 @@ func (e *Emu) endProcess(code uint32) {
 }
 
 func (e *Emu) loadNativeAsExe(abs string, data []byte) (*Module, error) {
-	m, err := e.loadNative(filepath.Base(abs), data)
-	if err != nil {
-		return nil, err
-	}
-	m.HostPath = abs
-	m.WinPath = e.exeWin
-	return m, nil
+	return e.loadNative(abs, e.exeWin, data)
 }
 
 // processInit runs in the main thread before the entry point.
@@ -447,6 +445,7 @@ func (e *Emu) initPEB() error {
 	m.W32(pp, 0x1000)
 	m.W32(pp+4, 0x1000)
 	m.W32(pp+8, 1) // normalized
+	m.W32(pp+0x18, uint32(b2u(e.ignoresCtrlC())))
 	strs := pp + 0x400
 	putUS := func(off uint64, s string) {
 		u := utf16.Encode([]rune(s))
@@ -552,9 +551,8 @@ func (e *Emu) initKUSER() {
 	m.W32(k+0x264, 1) // product type: workstation
 	m.W32(k+0x26C, 10)
 	m.W32(k+0x270, 0)
-	// processor features: SSE/SSE2/SSE3/RDTSC/CX16/NX...
-	for _, f := range []int{1, 3, 6, 7, 8, 9, 10, 12, 13, 17, 20, 23, 36, 37, 38} {
-		m.W8(k+0x274+uint64(f), 1)
+	for f := range uint32(64) { // ProcessorFeatures
+		m.W8(k+0x274+uint64(f), uint8(b2u(processorFeature(f))))
 	}
 	m.W32(k+0x3C0, 4)
 	e.refreshKUSER()

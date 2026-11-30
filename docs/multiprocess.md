@@ -55,8 +55,9 @@ channel only when somebody sleeps (cheap when nobody does).
 
 A process is *blocked forever* when all its live threads wait without a deadline
 (waits on waitable timers count as having the timer's due time as deadline;
-host I/O such as OS pipes and consoles uses short retry deadlines and is never
-"forever"). Waits on host-completed work (sockets, name lookups) use
+reads of the console and of host pipes are waits on the host, see below). A
+process with console control handlers, attached to the session's console, is
+never "forever" blocked: a host signal can make it go on. Waits on host-completed work (sockets, name lookups) use
 `e.blockHost(ready, timeout)`: the thread is marked `waitHost`, `idle` keeps
 polling it with the 1->10 ms backoff and never counts the process as blocked
 forever; host goroutines that complete work (DNS lookups) call `k.notify()`.
@@ -69,6 +70,20 @@ exits with `STATUS_POSSIBLE_DEADLOCK` (0xC0000194). Its exit signals its process
 object, so a parent waiting for it wakes up and the detector re-evaluates. A
 parent in `WaitForSingleObject(child, INFINITE)` is therefore never reported
 while the child runs.
+
+## Console
+
+`hostinput.go`: the state of one host input (terminal, pipe) is shared by all
+processes of the session. A guest read is a request; a goroutine that exists
+only while requests wait selects on the host file and reads what the first
+request wants, never more. The terminal has its own line mode for line reads and
+is raw while a process uses event functions; keys that were read and not
+consumed begin the next line, and at the end of the session they are typed into
+the terminal again (`TIOCSTI`).
+
+`conctrl.go`: control events, process groups, and the mapping of host signals.
+An event is queued to a process under the kernel lock; `schedule` starts a guest
+thread for it.
 
 ## Hang dump
 

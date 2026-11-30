@@ -55,7 +55,7 @@ func (o *mappingObj) unref() {
 	}
 	k.mu.Unlock()
 	if last && o.file != nil {
-		o.file.unref()
+		o.file.drop()
 	}
 }
 
@@ -109,7 +109,7 @@ func (e *Emu) createFileMapping(hf, sa uint64, flProt uint32, size uint64, name 
 			return e.fail(errFileInvalid)
 		}
 		mo.size, mo.file = size, fo
-		fo.ref()
+		fo.keep()
 		if protWritable(prot) {
 			mo.sec = mem.NewSection(size)
 			mo.loaded = make([]bool, mo.sec.Size()/mem.ChunkSize)
@@ -123,7 +123,7 @@ func (e *Emu) createFileMapping(hf, sa uint64, flProt uint32, size uint64, name 
 	o, existed := e.createNamed(key, mo)
 	if existed { // created by another process meanwhile
 		if mo.file != nil {
-			mo.file.unref()
+			mo.file.drop()
 		}
 		e.SetLastError(errAlreadyExists)
 	} else {

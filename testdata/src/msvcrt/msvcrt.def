@@ -1,0 +1,45 @@
+LIBRARY "msvcrt.dll"
+EXPORTS
+__C_specific_handler
+___lc_codepage_func
+___mb_cur_max_func
+__getmainargs
+__initenv DATA
+__iob_func
+__lconv_init
+__set_app_type
+__setusermatherr
+__p__commode
+__p__fmode
+__p___initenv
+_acmdln DATA
+_amsg_exit
+_cexit
+_c_exit
+_commode DATA
+_errno
+_exit
+_fmode DATA
+_initterm
+_lock
+_unlock
+_onexit
+_set_invalid_parameter_handler
+abort
+calloc
+exit
+fflush
+fprintf
+free
+fwrite
+getenv
+localeconv
+malloc
+memcpy
+memset
+printf
+signal
+strlen
+strncmp
+strstr
+vfprintf

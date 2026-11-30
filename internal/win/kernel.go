@@ -5,7 +5,9 @@ package win
 // guest process is one Emu on its own goroutine; see docs/multiprocess.md.
 
 import (
+	"cmp"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,15 +17,21 @@ import (
 // the fields below it and the state of every waitable object: signaled and
 // acquire are always called with mu held.
 type Kernel struct {
-	mu      sync.Mutex
-	procs   map[uint32]*Process // live processes
-	names   map[string]any      // "event:<name>", "mutex:<name>", "sem:<name>"
-	nextID  uint32
-	rootPID uint32
-	seq     uint64
-	live    int // processes started and not yet exited
-	blocked int // live processes whose threads are all blocked forever
+	mu       sync.Mutex
+	procs    map[uint32]*Process // live processes
+	names    map[string]any      // "event:<name>", "mutex:<name>", "sem:<name>"
+	nextID   uint32
+	rootPID  uint32
+	consoles uint32 // consoles besides the session's (conctrl.go)
+	nextPipe uint32 // unnamed pipes of NtCreateNamedPipeFile
+	seq      uint64
+	live     int // processes started and not yet exited
+	blocked  int // live processes whose threads are all blocked forever
 
+	inputMu sync.Mutex
+	inputs  map[*os.File]*hostInput // hostinput.go
+
+	files    fcbTable      // open files: share modes, locks (fcb.go)
 	luid     atomic.Uint64 // LUID allocator (security_token.go)
 	gen      atomic.Uint64 // bumped by notify
 	sleepers atomic.Int32
@@ -97,13 +105,17 @@ type Process struct {
 
 	// under k.mu
 	started, exited, blocked bool
+	prepared                 bool // loaded: its Emu may be inspected under the run lock
 	code                     uint32
+	image                    string // Windows path of the image
 
 	killReq  atomic.Bool
 	killCode atomic.Uint32
 
 	tokenOnce sync.Once
 	token     *tokenObj // primary token (security_token.go), set by tokenOnce
+
+	ctrl ctrlState // console control events (conctrl.go)
 
 	xp xprocState // cross-process access handshake, job membership (xproc.go)
 }
@@ -117,6 +129,7 @@ func (k *Kernel) newProcess(e *Emu, pid, parent uint32) *Process {
 	}
 	k.seq++
 	p := &Process{k: k, pid: pid, parent: parent, seq: k.seq, emu: e, done: make(chan struct{})}
+	p.inheritConsoleLocked()
 	k.procs[pid] = p
 	return p
 }
@@ -137,9 +150,51 @@ func (p *Process) markStarted() bool {
 	if p.started || p.exited {
 		return false
 	}
-	p.started = true
+	p.started, p.prepared = true, true
 	k.live++
 	return true
+}
+
+// markPrepared records that the creation of p is complete (a process created
+// suspended is not started yet).
+func (p *Process) markPrepared() {
+	p.k.mu.Lock()
+	p.prepared = true
+	p.k.mu.Unlock()
+}
+
+// setImage records the Windows path of p's image.
+func (p *Process) setImage(path string) {
+	p.k.mu.Lock()
+	p.image = path
+	p.k.mu.Unlock()
+}
+
+func (p *Process) imagePath() string {
+	p.k.mu.Lock()
+	defer p.k.mu.Unlock()
+	return p.image
+}
+
+// procInfo is a process as the snapshots and enumerations see it.
+type procInfo struct {
+	p      *Process
+	image  string
+	parent uint32
+}
+
+// processList returns the processes that exist, oldest first.
+func (k *Kernel) processList() []procInfo {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	var out []procInfo
+	for _, p := range k.procs {
+		if p.prepared && !p.exited {
+			out = append(out, procInfo{p, p.image, p.parent})
+		}
+	}
+	slices.SortFunc(out, func(a, b procInfo) int { return cmp.Compare(a.p.seq, b.p.seq) })
+	return out
 }
 
 // exit records the exit code, signals the process object and wakes waiters.
@@ -226,8 +281,20 @@ func (p *Process) deadlockVictim() bool {
 // endSession terminates every other started process (the root has exited:
 // the host exits with it) and waits up to grace for them to finish their
 // exit (handles closed, output flushed). A process stuck in a host call
-// that cannot be interrupted is abandoned when the host exits.
+// that cannot be interrupted is abandoned when the host exits. Processes that
+// handle a console control event of the host may first finish by themselves.
 func (k *Kernel) endSession(code uint32, grace time.Duration) {
+	limit := time.After(ctrlCloseWait)
+	for _, q := range k.lingering() {
+		select {
+		case <-q.done:
+		case <-limit:
+			limit = nil
+		}
+		if limit == nil {
+			break
+		}
+	}
 	k.mu.Lock()
 	var ps []*Process
 	for _, q := range k.procs {

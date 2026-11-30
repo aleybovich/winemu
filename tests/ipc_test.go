@@ -51,7 +51,7 @@ func TestIPCCmdPopenSystemRegisterWait(t *testing.T) {
 		"system(NULL)=1",
 		"regwait ok=1 wait=0 fired=1 code=3",
 		"unregister=1",
-		"ctrl=1",
+		"ctrl=0",
 	}, "\n") + "\n"
 	if r.Code != 0 || r.Stdout != want || !strings.Contains(r.Stderr, "'no_such_program_xyz' is not recognized") {
 		t.Fatalf("code %d\nstdout:\n%s\nstderr:\n%s", r.Code, r.Stdout, r.Stderr)

@@ -28,8 +28,12 @@ func (e *Emu) isBuiltinCmd(host string) bool {
 	return host != "" && strings.EqualFold(e.fs.toWin(host), builtinCmdPath)
 }
 
-// cmdInit is the state handed to a builtin cmd's main thread.
-type cmdInit struct{}
+// cmdInit is the state handed to a builtin cmd's main thread, cmdPause that
+// of one waiting for the key of "pause".
+type (
+	cmdInit  struct{}
+	cmdPause struct{ out any }
+)
 
 // loadBuiltinCmd prepares e (a new child process) as the builtin cmd.exe.
 // It runs on the parent's goroutine.
@@ -55,10 +59,18 @@ func cmdMain(e *Emu) uint64 {
 		e.endWait()
 		code, _ := st.exitStatus()
 		e.exitProcess(code)
+	case cmdPause:
+		if _, _, _, parked := e.con.getch(); parked {
+			return 0
+		}
+		e.cmdWrite(st.out, "\r\n")
 	case cmdInit:
 		t.xop = nil
 		code, child := e.cmdRun(e.cmdLine)
 		e.crt.flushAll()
+		if _, ok := t.xop.(cmdPause); ok {
+			return cmdMain(e)
+		}
 		if child == nil {
 			e.exitProcess(code)
 		}
@@ -313,7 +325,7 @@ func (e *Emu) cmdRun(cmdline string) (uint32, *Process) {
 		case ">>":
 			access, disp = fileAppendData, 4 // OPEN_ALWAYS
 		}
-		h := e.createFile(r.target, access, disp, 0)
+		h := e.createFile(r.target, access, fileShareRead|fileShareWrite, disp, 0)
 		if h == invalidHandle {
 			if r.op == "<" {
 				errOut("The system cannot find the file specified.")
@@ -401,8 +413,7 @@ func (e *Emu) cmdInternal(words []cmdWord, std [3]any) (uint32, bool) {
 		}
 	case word == "pause":
 		out("Press any key to continue . . . ")
-		e.con.getch()
-		out("\r\n")
+		e.Cur.xop = cmdPause{std[1]}
 	case word == "title":
 		e.con.title = rest
 	case word == "color":
@@ -447,15 +458,4 @@ func (e *Emu) resumedChild() (uint32, bool) {
 	e.endWait()
 	code, _ := p.exitStatus()
 	return code, true
-}
-
-func init() {
-	reg(dK32, "GenerateConsoleCtrlEvent", func(e *Emu) uint64 {
-		// CTRL_C_EVENT / CTRL_BREAK_EVENT; no handler is invoked (console
-		// control events are not delivered between guest processes)
-		if ev := e.Arg32(0); ev > 1 {
-			return e.fail(errInvalidParameter)
-		}
-		return 1
-	})
 }

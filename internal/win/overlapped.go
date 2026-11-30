@@ -125,11 +125,19 @@ func (e *Emu) getOverlappedResult(h, ov, count uint64, waitMs uint32, alertable 
 // only those issued by t; ov != 0: only that one). ok is false for an
 // invalid handle.
 func (e *Emu) cancelIo(h uint64, t *Thread, ov uint64) (n int, ok bool) {
+	if t == nil {
+		if n = e.cancelSyncIO(e.handles.get(h), ov); n > 0 {
+			defer e.k.notify()
+		}
+	}
 	if x := e.npEndOf(h); x != nil {
-		return e.npCancel(x, t, ov), true
+		return n + e.npCancel(x, t, ov), true
 	}
 	if n, ok := e.cancelSockIo(h, t, ov); ok {
 		return n, true
+	}
+	if fo, ok := e.handles.get(h).(*fileObj); ok {
+		return n + e.cancelFileOps(fo, t, ov), true
 	}
 	// other handle kinds complete their I/O synchronously: nothing pending
 	return 0, e.handles.get(h) != nil

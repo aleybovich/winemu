@@ -2,8 +2,7 @@
 
 package win
 
-// I/O completion ports, overlapped results, CancelIo(Ex) and user APCs for
-// completion routines.
+// I/O completion ports, overlapped results and CancelIo(Ex).
 //
 // A completion port is a kernel object: its packet queue is guarded by the
 // kernel lock and posting notifies every process, so ports work across
@@ -34,61 +33,54 @@ func (e *Emu) iocpArg(i int) *iocpObj {
 	return o
 }
 
-// user APCs (completion routines), per thread of this process
-type apcCall struct {
-	fn   uint64
-	args []uint64
+// portBound reports an object that cannot be associated with a completion
+// port: it is already, or it was not opened for overlapped I/O.
+func (e *Emu) portBound(obj any) bool {
+	switch o := obj.(type) {
+	case *sockObj:
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return o.ovl.port != nil
+	case *npEnd:
+		o.k().mu.Lock()
+		defer o.k().mu.Unlock()
+		return o.port != nil
+	case *fileObj:
+		p, _, _ := o.completionPort()
+		return p != nil || o.f != nil && o.kind == fileDisk && !o.overlapped
+	}
+	return false
 }
 
-func (e *Emu) queueAPC(t *Thread, fn uint64, args ...uint64) {
-	n := e.netSt()
-	if n.ovl.apcs == nil {
-		n.ovl.apcs = map[*Thread][]apcCall{}
+// unbindSockPort ends a socket's association with its completion port.
+func (e *Emu) unbindSockPort(obj any) {
+	if o, ok := obj.(*sockObj); ok {
+		o.mu.Lock()
+		o.ovl.port, o.ovl.key = nil, 0
+		o.mu.Unlock()
 	}
-	n.ovl.apcs[t] = append(n.ovl.apcs[t], apcCall{fn, args})
 }
 
-func (e *Emu) hasAPC(t *Thread) bool { return e.net != nil && len(e.net.ovl.apcs[t]) > 0 }
-
-// runAlertAPCs runs the current thread's queued APCs if the wait is
-// alertable; it reports whether any ran (the wait then returns
-// WAIT_IO_COMPLETION).
-func (e *Emu) runAlertAPCs(alertable bool) bool {
-	t := e.Cur
-	if !alertable || !e.hasAPC(t) {
-		return false
+// bindPort associates obj with port; it returns a Win32 error.
+func (e *Emu) bindPort(obj any, port *iocpObj, key uint64) uint32 {
+	if e.portBound(obj) {
+		return errInvalidParameter
 	}
-	e.endWaitIf()
-	for e.hasAPC(t) {
-		q := e.net.ovl.apcs[t]
-		c := q[0]
-		e.net.ovl.apcs[t] = q[1:]
-		e.unlockedCall(func() { e.CallGuest(c.fn, c.args...) })
+	switch o := obj.(type) {
+	case *sockObj:
+		o.mu.Lock()
+		o.ovl.port, o.ovl.key = port, key
+		o.mu.Unlock()
+	case *npEnd:
+		o.k().mu.Lock()
+		o.port, o.key = port, key
+		o.k().mu.Unlock()
+	case *fileObj:
+		fileRefMu.Lock()
+		o.port, o.portKey = port, key
+		fileRefMu.Unlock()
 	}
-	delete(e.net.ovl.apcs, t)
-	return true
-}
-
-// wakeOnAPC makes a queued APC end the alertable wait the current call just
-// parked in (the call is re-executed and runs it).
-func (e *Emu) wakeOnAPC(alertable bool) {
-	t := e.Cur
-	if !alertable || !e.skipRet || !t.waiting {
-		return
-	}
-	inner := t.wait
-	t.wait = func() bool { return e.hasAPC(t) || inner != nil && inner() }
-}
-
-// alertWait wraps a WaitFor*/SleepEx implementation with alertable-wait
-// semantics: queued APCs run and the wait returns WAIT_IO_COMPLETION.
-func (e *Emu) alertWait(alertable bool, wait func() uint64) uint64 {
-	if e.runAlertAPCs(alertable) {
-		return waitIOCompletion
-	}
-	r := wait()
-	e.wakeOnAPC(alertable)
-	return r
+	return 0
 }
 
 func init() {
@@ -111,35 +103,14 @@ func init() {
 				return e.fail(errInvalidParameter)
 			}
 		}
-		bound := false
-		switch o := obj.(type) {
-		case *sockObj:
-			o.mu.Lock()
-			bound = o.ovl.port != nil
-			o.mu.Unlock()
-		case *npEnd:
-			o.k().mu.Lock()
-			bound = o.port != nil
-			o.k().mu.Unlock()
-		}
-		if bound {
-			return e.fail(errInvalidParameter) // a handle is associated with one port, once
+		if e.portBound(obj) {
+			return e.fail(errInvalidParameter) // a handle opened for overlapped I/O is associated with one port, once
 		}
 		if port == nil {
 			port = &iocpObj{k: e.k}
 			ph = e.handles.add(port)
 		}
-		switch o := obj.(type) {
-		case *sockObj:
-			o.mu.Lock()
-			o.ovl.port, o.ovl.key = port, key
-			o.mu.Unlock()
-		case *npEnd:
-			o.k().mu.Lock()
-			o.port, o.key = port, key
-			o.k().mu.Unlock()
-		}
-		// other handle kinds complete their I/O synchronously: nothing to queue
+		e.bindPort(obj, port, key)
 		return ph
 	})
 	reg(k, "PostQueuedCompletionStatus", func(e *Emu) uint64 {
@@ -246,6 +217,10 @@ func init() {
 			o.k().mu.Lock()
 			o.skipPort = skip
 			o.k().mu.Unlock()
+		case *fileObj:
+			fileRefMu.Lock()
+			o.skipPort = skip
+			fileRefMu.Unlock()
 		}
 		return 1 // FILE_SKIP_SET_EVENT_ON_HANDLE: handles are never signalled by I/O here
 	})

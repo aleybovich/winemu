@@ -1,51 +1,41 @@
 package win
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
-	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
 // Console provides the Windows console on top of the host terminal.
 type Console struct {
 	e            *Emu
-	in           *bufio.Reader
-	inMode       uint32
+	in           *hostInput // shared by the processes of the session
 	outMode      uint32
 	attr         uint16
 	title        string
 	cp           uint32
 	outCP        uint32
-	rawSaved     any
 	pending      []byte // partial UTF-8 sequence for output
 	ctrlHandlers []uint64
-	inputEcho    bool
-	pushback     []rune
+	pushback     []uint16 // _ungetch, and the second code of a key
 	vx, vy       int
-	pendingIn    []uint16
-	keyUp        rune
 	cursorHidden bool
-	rawWanted    bool
 }
 
 const defaultAttr = 0x07
 
 func newConsole(e *Emu) *Console {
-	c := &Console{e: e, in: bufio.NewReaderSize(e.Opt.Stdin, 4096), inMode: 0x1F7, outMode: 0x7,
-		attr: defaultAttr, cp: 65001, outCP: 65001}
-	e.handles.set(stdInputHandle, &fileObj{f: e.Opt.Stdin, kind: kindOf(e.Opt.Stdin), console: 1, win: "CONIN$"})
-	e.handles.set(stdOutputHandle, &fileObj{f: e.Opt.Stdout, kind: kindOf(e.Opt.Stdout), console: 2, win: "CONOUT$"})
-	e.handles.set(stdErrorHandle, &fileObj{f: e.Opt.Stderr, kind: kindOf(e.Opt.Stderr), console: 2, win: "CONOUT$"})
+	c := &Console{e: e, in: e.k.hostInput(e.Opt.Stdin), outMode: 0x7, attr: defaultAttr, cp: 65001, outCP: 65001}
+	e.handles.set(stdInputHandle, c.input())
+	for h, f := range map[uint64]*os.File{stdOutputHandle: e.Opt.Stdout, stdErrorHandle: e.Opt.Stderr} {
+		e.handles.set(h, &fileObj{f: f, kind: kindOf(f), console: 2, tty: isTerminal(f), win: "CONOUT$"})
+	}
 	return c
-}
-
-func isTerminal(f *os.File) bool {
-	st, err := f.Stat()
-	return err == nil && st.Mode()&os.ModeCharDevice != 0
 }
 
 func kindOf(f *os.File) int {
@@ -62,9 +52,9 @@ func kindOf(f *os.File) int {
 	return fileDisk
 }
 
-// isConsoleHandle reports whether a handle refers to an interactive console.
+// isConsole reports whether a handle refers to an interactive console.
 func (c *Console) isConsole(fo *fileObj) bool {
-	return fo != nil && fo.console != 0 && fo.kind == fileChar
+	return fo != nil && fo.console != 0 && fo.tty
 }
 
 // writeOut writes bytes destined for a console output handle.
@@ -139,79 +129,82 @@ func (c *Console) restore() {
 			fo.f.Write([]byte("\x1b[?25h"))
 		}
 	}
-	c.rawWanted = false
-	c.leaveRaw()
 }
 
-// readLine reads one line of cooked input (including the newline).
-func (c *Console) readLine() (string, error) {
-	if !c.rawWanted {
-		c.leaveRaw()
-	}
-	defer c.e.releaseRun()() // host read: other processes may touch this one
-	s, err := c.in.ReadString('\n')
-	if err != nil && s == "" {
-		return "", err
-	}
-	return s, nil
+// input returns a new file object for the console input (CONIN$).
+func (c *Console) input() *fileObj {
+	f := c.e.Opt.Stdin
+	return &fileObj{f: f, kind: kindOf(f), console: 1, tty: c.in.tty, in: c.in, win: "CONIN$", access: genericRead | genericWrite}
 }
 
-// readRaw reads up to n bytes from stdin.
-func (c *Console) readRaw(p []byte) (int, error) {
-	defer c.e.releaseRun()()
-	n, err := c.in.Read(p)
-	if err == io.EOF && n > 0 {
-		err = nil
+// echoLeft shows typed-ahead characters the terminal could not be given back
+// for line editing.
+func (c *Console) echoLeft(in *hostInput) {
+	in.mu.Lock()
+	b := slices.Clone(in.left)
+	echo := in.mode&enableEchoInput != 0
+	in.mu.Unlock()
+	if len(b) == 0 || !echo {
+		return
 	}
-	return n, err
+	if fo, ok := c.e.handles.get(stdOutputHandle).(*fileObj); ok && fo.tty {
+		c.write(fo, bytes.ReplaceAll(b, []byte("\r"), []byte("\r\n")))
+	}
 }
 
-// getch reads a single key without echo (as _getch does).
-func (c *Console) getch() (rune, bool) {
-	if len(c.pushback) > 0 {
-		r := c.pushback[0]
+// getch reads a single key without echo (as _getch does): a UTF-16 unit, or
+// one of the two codes of a key without a character (code; so is what
+// _ungetch put back). ok is false at the end of the input; with parked the
+// thread waits.
+func (c *Console) getch() (ch uint16, code, ok, parked bool) {
+	if len(c.pushback) > 0 && c.e.Cur.hread == nil {
+		ch = c.pushback[0]
 		c.pushback = c.pushback[1:]
-		return r, true
+		return ch, true, true, false
 	}
-	if isTerminal(c.e.Opt.Stdin) && !c.rawWanted {
-		c.enterRaw()
-		defer c.leaveRaw()
+	r, parked := c.e.hostRead(c.in, c.in, 0, func() *hostRead {
+		if !c.in.tty {
+			return runeRead(c.in)
+		}
+		c.in.setKeys(c.e)
+		return getchRead(c.in)
+	})
+	switch {
+	case parked:
+		return 0, false, false, true
+	case len(r.recs) > 0:
+		ch, codes, _ := getchCode(&r.recs[0])
+		if ch == 0 {
+			c.pushback = append(c.pushback, uint16(codes[1]))
+			return uint16(codes[0]), true, true, false
+		}
+		return ch, false, true, false
+	case len(r.data) == 0:
+		return 0, false, false, false
 	}
-	relock := c.e.releaseRun()
-	r, _, err := c.in.ReadRune()
-	relock()
-	if err != nil {
-		return 0, false
+	ru, _ := utf8.DecodeRune(r.data)
+	if ru == '\n' {
+		ru = '\r'
 	}
-	if r == '\n' {
-		r = '\r'
-	}
-	return r, true
+	u := utf16.AppendRune(nil, ru)
+	c.pushback = append(c.pushback, u[1:]...)
+	return u[0], false, true, false
 }
 
-// kbhit reports whether input is available.
+// kbhit reports whether _getch would return at once.
 func (c *Console) kbhit() bool {
-	if len(c.pushback) > 0 || c.in.Buffered() > 0 {
+	if len(c.pushback) > 0 {
 		return true
 	}
-	return inputReady(c.e.Opt.Stdin)
-}
-
-func (c *Console) enterRaw() {
-	if c.rawSaved != nil {
-		return
+	in := c.in
+	in.setKeys(c.e)
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if !in.tty {
+		return len(in.left) > 0 || len(in.reqs) == 0 && inputReady(in.f)
 	}
-	if s, ok := setRaw(c.e.Opt.Stdin); ok {
-		c.rawSaved = s
-	}
-}
-
-func (c *Console) leaveRaw() {
-	if c.rawSaved == nil || c.rawWanted {
-		return
-	}
-	restoreTerm(c.e.Opt.Stdin, c.rawSaved)
-	c.rawSaved = nil
+	in.poll(maxConEvents)
+	return in.err != nil || slices.ContainsFunc(in.events, func(r inRec) bool { _, _, ok := getchCode(&r); return ok })
 }
 
 // size returns terminal columns and rows.

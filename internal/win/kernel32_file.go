@@ -27,7 +27,11 @@ const (
 	attrArchive   = 0x20
 	attrNormal    = 0x80
 	attrReparse   = 0x400
-	invalidAttrs  = 0xFFFFFFFF
+
+	fileFlagDeleteOnClose = 0x04000000
+	fileFlagOpenReparse   = 0x00200000
+
+	invalidAttrs = 0xFFFFFFFF
 )
 
 // ---------------------------------------------------------------------------
@@ -46,31 +50,24 @@ func (e *Emu) fileObj(h uint64) *fileObj {
 	return fo
 }
 
-// fileRead reads from a file object, handling console and pipes.
+// fileRead reads from a file object that has data or is at its end (see
+// blockOnEmptyPipe and hostFileRead for those that can keep a reader
+// waiting).
 func (e *Emu) fileRead(fo *fileObj, p []byte) (int, error) {
 	switch {
 	case fo.nul:
 		return 0, io.EOF
 	case fo.pipe != nil:
-		for {
-			n, eof := fo.pipe.read(p)
-			switch {
-			case n > 0 || len(p) == 0:
-				return n, nil
-			case eof:
-				return 0, io.ErrClosedPipe
-			case fo.pipe.k == nil:
-				return 0, nil
-			}
-			// kernel pipe: the writer is another process (or thread); this
-			// reader blocks like a host pipe read would
-			e.hostWait(func() bool { n, closedW := fo.pipe.state(); return n > 0 || closedW })
+		n, eof := fo.pipe.read(p)
+		if n == 0 && eof && len(p) > 0 {
+			return 0, io.ErrClosedPipe
 		}
-	case fo.console == 1:
-		e.crt.flushStd()
-		return e.con.readRaw(p)
+		return n, nil
 	case fo.isDir:
 		return 0, syscall.EISDIR
+	}
+	if fo.fcb != nil && fo.fcb.nlocks.Load() != 0 && e.lockedOut(fo, uint32(len(p)), false) {
+		return 0, syscall.EACCES
 	}
 	return fo.f.Read(p)
 }
@@ -98,15 +95,17 @@ const maxDirectRead = 1 << 30
 // data and an open write end; the API call is re-executed when the thread
 // resumes, and the other threads of the process keep running meanwhile. It
 // reports whether the caller must return now (its return value is unused).
-func (e *Emu) blockOnEmptyPipe(fo *fileObj) bool {
+func (e *Emu) blockOnEmptyPipe(fo *fileObj, ov uint64) bool {
 	if fo.pipe != nil {
 		ready := func() bool { n, closedW := fo.pipe.state(); return n > 0 || closedW }
 		if !ready() {
-			e.block(ready, infinite)
+			e.blockIO(fo, ov, ready, false)
 			return true
 		}
 	}
-	e.endWaitIf()
+	if fo.in == nil { // else hostFileRead ends the wait
+		e.endWaitIf()
+	}
 	return false
 }
 
@@ -124,6 +123,9 @@ func (e *Emu) fileWrite(fo *fileObj, p []byte) (int, error) {
 	case fo.console == 1:
 		return 0, syscall.EBADF
 	}
+	if fo.fcb != nil && fo.fcb.nlocks.Load() != 0 && e.lockedOut(fo, uint32(len(p)), true) {
+		return 0, syscall.EACCES
+	}
 	if fo.append {
 		fo.f.Seek(0, io.SeekEnd)
 	}
@@ -137,13 +139,13 @@ func fileAttrs(st os.FileInfo, name string) uint32 {
 	} else {
 		a |= attrArchive
 	}
-	if st.Mode()&0o200 == 0 {
+	if st.Mode()&0o200 == 0 && st.Mode()&os.ModeSymlink == 0 {
 		a |= attrReadonly
 	}
 	if st.Mode()&os.ModeSymlink != 0 {
 		a |= attrReparse
 	}
-	if strings.HasPrefix(name, ".") && name != "." && name != ".." {
+	if hostHidden(st) {
 		a |= attrHidden
 	}
 	return a
@@ -169,26 +171,22 @@ func fileID(st os.FileInfo) (uint64, uint64, uint32) {
 // ---------------------------------------------------------------------------
 // CreateFile
 
-func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
+func (e *Emu) createFile(name string, access, share, disp, flags uint32) uint64 {
 	if key, ok := npKey(name); ok { // named pipe client (namedpipe.go)
 		return e.openPipeClient(key, access, flags)
 	}
 	if dev := deviceName(name); dev != "" {
 		switch dev {
 		case "NUL":
-			return e.handles.add(&fileObj{nul: true, kind: fileChar, win: "NUL"})
+			return e.handles.add(&fileObj{nul: true, kind: fileChar, win: "NUL", access: access})
 		case "CONIN$":
-			fo := *e.fileObj(stdInputHandle)
-			fo.refs, fo.fdc = 0, nil // the copy shares f: never park it
-			return e.handles.add(&fo)
+			return e.handles.add(e.con.input())
 		case "CONOUT$", "CON":
 			fo := *e.fileObj(stdOutputHandle)
-			fo.refs = 0
 			if dev == "CON" && access&genericWrite == 0 {
-				fo = *e.fileObj(stdInputHandle)
-				fo.refs = 0
+				return e.handles.add(e.con.input())
 			}
-			fo.fdc = nil // the copy shares f: never park it
+			fo.refs, fo.hrefs, fo.fdc, fo.fcb = 0, 0, nil, nil // the copy shares f: never park it
 			return e.handles.add(&fo)
 		}
 		return e.fail(errFileNotFound)
@@ -199,18 +197,40 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 	host := e.fs.toHost(name)
 	st, statErr := os.Stat(host)
 	exists := statErr == nil
+	if flags&fileFlagDeleteOnClose != 0 {
+		access |= accessDelete
+	}
+	sa := newShareAccess(access, share)
+	if flags&fileFlagOpenReparse != 0 {
+		if lst, err := os.Lstat(host); err == nil && lst.Mode()&os.ModeSymlink != 0 {
+			return e.openLink(name, host, lst, access, disp, flags, sa)
+		}
+	}
 	if exists && st.IsDir() {
-		if flags&0x02000000 == 0 && access&(genericWrite|fileWriteData|fileAppendData) != 0 {
+		if flags&0x02000000 == 0 { // FILE_FLAG_BACKUP_SEMANTICS
 			return e.failH(errAccessDenied)
 		}
-		if flags&0x02000000 == 0 && access&(genericRead|fileReadData) != 0 {
+		switch disp {
+		case 1:
+			return e.failH(errFileExists)
+		case 2, 5: // a directory is not overwritten
 			return e.failH(errAccessDenied)
 		}
 		f, err := os.Open(host)
 		if err != nil {
 			return e.failH(winErr(err))
 		}
-		return e.handles.add(&fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, isDir: true, access: access})
+		fcb, ok := e.k.files.open(st, sa)
+		if !ok {
+			f.Close()
+			return e.failH(errSharing)
+		}
+		e.SetLastError(0)
+		if disp == 4 {
+			e.SetLastError(errAlreadyExists)
+		}
+		return e.handles.add(&fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, isDir: true, access: access,
+			overlapped: flags&fileFlagOverlapped != 0, fcb: fcb, share: sa, delClose: flags&fileFlagDeleteOnClose != 0})
 	}
 	write := access&(genericWrite|genericAll|fileWriteData|fileAppendData|0x40000) != 0
 	read := access&(genericRead|genericAll|fileReadData) != 0
@@ -263,7 +283,15 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 		perm = 0o444
 	}
 	cacheFlags, cacheable := fdCacheFlags(of)
-	cacheable = cacheable && flags&0x04000000 == 0
+	cacheable = cacheable && flags&fileFlagDeleteOnClose == 0
+	// the sharing check comes before the open, which may truncate the file
+	var fc *fcb
+	if exists {
+		var ok bool
+		if fc, ok = e.k.files.open(st, sa); !ok {
+			return e.failH(errSharing)
+		}
+	}
 	var f *os.File
 	var openSt os.FileInfo
 	if cacheable && exists {
@@ -271,7 +299,15 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 	}
 	if f == nil {
 		var err error
-		f, err = os.OpenFile(host, of, perm)
+		var parked bool
+		if e.Cur.mayPark && exists && st.Mode()&os.ModeNamedPipe != 0 {
+			if f, err, parked = e.openFIFO(host, of); parked {
+				fc.undo(sa)
+				return 0
+			}
+		} else {
+			f, err = os.OpenFile(host, of, perm)
+		}
 		if (errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)) && hostFdc.drop() {
 			f, err = os.OpenFile(host, of, perm)
 		}
@@ -280,6 +316,7 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 			f, err = os.Open(host)
 		}
 		if err != nil {
+			fc.undo(sa)
 			code := winErr(err)
 			if code == errFileNotFound {
 				if _, e2 := os.Stat(filepath.Dir(host)); e2 != nil {
@@ -293,10 +330,22 @@ func (e *Emu) createFile(name string, access, disp, flags uint32) uint64 {
 			openSt = nil
 		}
 	}
-	fo := &fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, access: access,
-		reg:      openSt != nil && openSt.Mode().IsRegular(),
-		append:   access&fileAppendData != 0 && access&(fileWriteData|genericWrite) == 0,
-		delClose: flags&0x04000000 != 0}
+	if openSt != nil && (fc == nil || !os.SameFile(st, openSt)) { // created, or replaced meanwhile
+		fc.undo(sa)
+		var ok bool
+		if fc, ok = e.k.files.open(openSt, sa); !ok {
+			f.Close()
+			return e.failH(errSharing)
+		}
+	}
+	fo := &fileObj{f: f, host: host, win: e.fs.full(name), kind: fileDisk, access: access, fcb: fc, share: sa,
+		overlapped: flags&fileFlagOverlapped != 0,
+		reg:        openSt != nil && openSt.Mode().IsRegular(),
+		append:     access&fileAppendData != 0 && access&(fileWriteData|genericWrite) == 0,
+		delClose:   flags&0x04000000 != 0}
+	if openSt != nil && openSt.Mode()&os.ModeNamedPipe != 0 {
+		fo.in = newHostInput(e.k, f)
+	}
 	if cacheable && fo.reg && exists && os.SameFile(st, openSt) { // not for a file this open created
 		fo.fdc, fo.fdcHost, fo.fdcFlags, fo.openSt = hostFdc, host, cacheFlags, openSt
 	}
@@ -384,14 +433,9 @@ func (e *Emu) findFirst(pattern string) (*findObj, uint32) {
 	if !strings.ContainsAny(pat, "*?<>\"") {
 		// exact name
 		p := e.fs.toHost(full)
-		st, err := os.Lstat(p)
+		st, err := lstatWin(p)
 		if err != nil {
-			return nil, winErr(err)
-		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			if st2, err := os.Stat(p); err == nil {
-				st = st2
-			}
+			return nil, winErrPath(err, p)
 		}
 		return &findObj{dir: host, entries: []os.FileInfo{st}, names: []string{filepath.Base(p)}}, 0
 	}
@@ -423,12 +467,7 @@ func (e *Emu) findFirst(pattern string) (*findObj, uint32) {
 		if err != nil {
 			continue
 		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			if st2, err := os.Stat(filepath.Join(host, en.Name())); err == nil {
-				st = st2
-			}
-		}
-		fo.entries = append(fo.entries, st)
+		fo.entries = append(fo.entries, asLink(st, filepath.Join(host, en.Name())))
 		fo.names = append(fo.names, en.Name())
 	}
 	if len(fo.entries) == 0 {
@@ -437,7 +476,8 @@ func (e *Emu) findFirst(pattern string) (*findObj, uint32) {
 	return fo, 0
 }
 
-func (e *Emu) writeFindData(a uint64, st os.FileInfo, name string, wide bool) {
+func (e *Emu) writeFindData(a uint64, fo *findObj, i int, wide bool) {
+	st, name := fo.entries[i], fo.names[i]
 	m := e.Mem
 	size := uint64(592)
 	if !wide {
@@ -455,6 +495,9 @@ func (e *Emu) writeFindData(a uint64, st os.FileInfo, name string, wide bool) {
 	}
 	m.W32(a+28, uint32(sz>>32))
 	m.W32(a+32, uint32(sz))
+	if st.Mode()&os.ModeSymlink != 0 {
+		m.W32(a+36, reparseTag(st, filepath.Join(fo.dir, name))) // dwReserved0
+	}
 	if wide {
 		u := utf16.Encode([]rune(name))
 		if len(u) > 259 {
@@ -472,7 +515,7 @@ func (e *Emu) writeFindData(a uint64, st os.FileInfo, name string, wide bool) {
 func init() {
 	k := dK32
 	regAW(k, "CreateFile", func(e *Emu, w bool) uint64 {
-		h := e.createFile(e.strArg(0, w), e.Arg32(1), e.Arg32(4), e.Arg32(5))
+		h := e.createFileParking(e.strArg(0, w), e.Arg32(1), e.Arg32(2), e.Arg32(4), e.Arg32(5))
 		if h != invalidHandle {
 			e.handles.setInherit(h, e.saInherit(e.Arg(3)))
 		}
@@ -485,7 +528,7 @@ func init() {
 			flags = e.Mem.R32(p+4) | e.Mem.R32(p+8)
 			sa = e.Mem.R64(p + 16) // lpSecurityAttributes
 		}
-		h := e.createFile(e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(3), flags)
+		h := e.createFileParking(e.WStr(e.Arg(0)), e.Arg32(1), e.Arg32(2), e.Arg32(3), flags)
 		if h != invalidHandle {
 			e.handles.setInherit(h, e.saInherit(sa))
 		}
@@ -547,137 +590,6 @@ func init() {
 		}
 		e.SetLastError(0)
 		return uint64(fo.kind)
-	})
-	reg(k, "ReadFile", func(e *Emu) uint64 {
-		if x := e.npEndOf(e.Arg(0)); x != nil {
-			return e.npRead(x, e.Arg(1), e.Arg32(2), e.Arg(3), e.Arg(4))
-		}
-		fo := e.fileObj(e.Arg(0))
-		buf, n, nread := e.Arg(1), e.Arg32(2), e.Arg(3)
-		if nread != 0 {
-			e.Mem.W32(nread, 0)
-		}
-		if fo == nil {
-			return e.fail(errInvalidHandle)
-		}
-		if ov := e.Arg(4); ov != 0 && fo.f != nil && fo.console == 0 {
-			off := int64(e.Mem.R32(ov+16)) | int64(e.Mem.R32(ov+20))<<32
-			fo.f.Seek(off, io.SeekStart)
-		}
-		if e.blockOnEmptyPipe(fo) {
-			return 0
-		}
-		var got int
-		var err error
-		if n > 0 && n <= maxDirectRead && regularFile(fo) && e.Mem.CanAccess(buf, uint64(n)) {
-			// straight into guest memory; an unmapped buffer takes the
-			// staging path below, which faults after the read as before
-			got = e.Mem.WriteFunc(buf, int(n), func(p []byte) int {
-				if err != nil {
-					return 0
-				}
-				var k int
-				k, err = fo.f.Read(p)
-				return k
-			})
-		} else {
-			tmp := make([]byte, n)
-			if isOSPipe(fo) {
-				var again bool
-				got, err, again = e.pipeIO(fo, tmp, false)
-				if again {
-					e.block(func() bool { return true }, 1)
-					return 0
-				}
-				if err == io.EOF {
-					return e.fail(errBrokenPipe)
-				}
-			} else {
-				got, err = e.fileRead(fo, tmp)
-			}
-			if got > 0 {
-				e.Mem.Write(buf, tmp[:got])
-			}
-		}
-		if nread != 0 {
-			e.Mem.W32(nread, uint32(got))
-		}
-		if ov := e.Arg(4); ov != 0 {
-			e.Mem.W64(ov+8, uint64(got))
-			e.Mem.W64(ov, 0)
-		}
-		if err != nil && err != io.EOF {
-			if err == io.ErrClosedPipe {
-				return e.fail(errBrokenPipe)
-			}
-			if got == 0 {
-				return e.fail(winErr(err))
-			}
-		}
-		return 1
-	})
-	reg(k, "WriteFile", func(e *Emu) uint64 {
-		if x := e.npEndOf(e.Arg(0)); x != nil {
-			return e.npWrite(x, e.Arg(1), e.Arg32(2), e.Arg(3), e.Arg(4))
-		}
-		fo := e.fileObj(e.Arg(0))
-		buf, n, nw := e.Arg(1), e.Arg32(2), e.Arg(3)
-		if nw != 0 {
-			e.Mem.W32(nw, 0)
-		}
-		if fo == nil {
-			return e.fail(errInvalidHandle)
-		}
-		if fo.console == 2 {
-			e.crt.flushStd()
-		}
-		if ov := e.Arg(4); ov != 0 && fo.f != nil && fo.console == 0 {
-			off := int64(e.Mem.R32(ov+16)) | int64(e.Mem.R32(ov+20))<<32
-			if uint32(off) != 0xFFFFFFFF {
-				fo.f.Seek(off, io.SeekStart)
-			}
-		}
-		var got int
-		var err error
-		if n > 0 && regularFile(fo) && e.Mem.CanAccess(buf, uint64(n)) {
-			// straight from guest memory (fileWrite for a regular file); an
-			// unmapped buffer takes the staging path, which faults before
-			// writing anything as before
-			if fo.append {
-				fo.f.Seek(0, io.SeekEnd)
-			}
-			got = e.Mem.ReadFunc(buf, int(n), func(p []byte) int {
-				var k int
-				k, err = fo.f.Write(p)
-				return k
-			})
-		} else if data := e.Mem.ReadBytes(buf, int(n)); isOSPipe(fo) {
-			if e.inWait() {
-				e.endWait()
-			}
-			var again bool
-			got, err, again = e.pipeIO(fo, data, true)
-			if again {
-				e.block(func() bool { return true }, 1)
-				return 0
-			}
-		} else {
-			got, err = e.fileWrite(fo, data)
-		}
-		if nw != 0 {
-			e.Mem.W32(nw, uint32(got))
-		}
-		if ov := e.Arg(4); ov != 0 {
-			e.Mem.W64(ov+8, uint64(got))
-			e.Mem.W64(ov, 0)
-		}
-		if err != nil {
-			if err == io.ErrClosedPipe {
-				return e.fail(errBrokenPipe)
-			}
-			return e.fail(winErr(err))
-		}
-		return 1
 	})
 	reg(k, "FlushFileBuffers", func(e *Emu) uint64 {
 		if x := e.npEndOf(e.Arg(0)); x != nil {
@@ -776,10 +688,6 @@ func init() {
 		return 1
 	})
 	reg(k, "SetFileValidData", retTrue)
-	reg(k, "LockFile", retTrue)
-	reg(k, "LockFileEx", retTrue)
-	reg(k, "UnlockFile", retTrue)
-	reg(k, "UnlockFileEx", retTrue)
 	reg(k, "GetFileTime", func(e *Emu) uint64 {
 		fo := e.fileObj(e.Arg(0))
 		if fo == nil || fo.f == nil {
@@ -842,140 +750,27 @@ func init() {
 		m.W32(a+48, uint32(ino))
 		return 1
 	})
-	reg(k, "GetFileInformationByHandleEx", func(e *Emu) uint64 {
-		fo := e.fileObj(e.Arg(0))
-		if fo == nil {
-			return e.fail(errInvalidHandle)
-		}
-		class, a, n := e.Arg32(1), e.Arg(2), e.Arg32(3)
-		st, err := e.statObj(fo)
-		if err != nil {
-			return e.fail(winErr(err))
-		}
-		m := e.Mem
-		switch class {
-		case 0: // FileBasicInfo
-			c, ac, w := fileTimes(st)
-			m.W64(a, c)
-			m.W64(a+8, ac)
-			m.W64(a+16, w)
-			m.W64(a+24, w)
-			m.W32(a+32, fileAttrs(st, filepath.Base(fo.host)))
-			m.W32(a+36, 0)
-		case 1: // FileStandardInfo
-			sz := uint64(st.Size())
-			if st.IsDir() {
-				sz = 0
-			}
-			_, _, nl := fileID(st)
-			m.W64(a, (sz+4095)&^4095)
-			m.W64(a+8, sz)
-			m.W32(a+16, nl)
-			m.W8(a+20, 0)
-			m.W8(a+21, uint8(b2u(st.IsDir())))
-			m.W16(a+22, 0)
-		case 2: // FileNameInfo
-			name := fo.win
-			if len(name) >= 2 && name[1] == ':' {
-				name = name[2:]
-			}
-			u := utf16.Encode([]rune(name))
-			m.W32(a, uint32(2*len(u)))
-			if uint32(4+2*len(u)) > n {
-				return e.fail(errMoreData)
-			}
-			m.WriteUnits(a+4, u)
-		case 9: // FileAttributeTagInfo
-			m.W32(a, fileAttrs(st, filepath.Base(fo.host)))
-			m.W32(a+4, 0)
-		case 18: // FileIdInfo
-			ino, dev, _ := fileID(st)
-			m.W64(a, dev)
-			m.W64(a+8, ino)
-			m.W64(a+16, 0)
-		case 10, 11, 14, 15: // FileId/Full DirectoryInfo (+Restart)
-			if !fo.isDir {
-				return e.fail(errInvalidParameter)
-			}
-			if class == 11 || class == 15 {
-				fo.dirPos = 0
-			}
-			if _, ok := e.fillDirInfo(fo, a, n, class <= 11, false); !ok {
-				if fo.dirPos >= len(e.dirListing(fo)) {
-					return e.fail(errNoMoreFiles)
-				}
-				return e.fail(errMoreData)
-			}
-		case 16: // FileStorageInfo
-			m.Fill(a, 0, uint64(n))
-			for i := uint64(0); i < 4; i++ {
-				m.W32(a+4*i, 4096)
-			}
-		default:
-			return e.fail(errInvalidParameter)
-		}
-		return 1
-	})
-	reg(k, "SetFileInformationByHandle", func(e *Emu) uint64 {
-		fo := e.fileObj(e.Arg(0))
-		if fo == nil {
-			return e.fail(errInvalidHandle)
-		}
-		class, a := e.Arg32(1), e.Arg(2)
-		m := e.Mem
-		switch class {
-		case 0: // basic info: times + attributes
-			if w := m.R64(a + 16); w != 0 && w != ^uint64(0) && fo.host != "" {
-				t := filetimeToUnix(w)
-				os.Chtimes(fo.host, t, t)
-			}
-			if at := m.R32(a + 32); at != 0 && fo.host != "" {
-				e.setAttrs(fo.host, at)
-			}
-		case 4, 21: // FileDispositionInfo(Ex)
-			if m.R8(a)&1 != 0 {
-				fo.delClose = true
-			} else {
-				fo.delClose = false
-			}
-		case 6, 5: // FileEndOfFileInfo / FileAllocationInfo
-			if class == 6 && fo.f != nil {
-				if err := fo.f.Truncate(int64(m.R64(a))); err != nil {
-					return e.fail(winErr(err))
-				}
-			}
-		case 3, 22: // FileRenameInfo(Ex)
-			replace := m.R8(a) != 0
-			if class == 22 {
-				replace = m.R32(a)&1 != 0
-			}
-			nlen := m.R32(a + 16)
-			name := m.WStrN(a+20, int(nlen/2))
-			dst := e.fs.toHost(name)
-			if !replace {
-				if _, err := os.Stat(dst); err == nil {
-					return e.fail(errAlreadyExists)
-				}
-			}
-			hostFdc.forget(dst)
-			if err := os.Rename(fo.host, dst); err != nil {
-				return e.fail(winErr(err))
-			}
-			fo.host = dst
-			fo.win = e.fs.full(name)
-		default:
-			return e.fail(errInvalidParameter)
-		}
-		return 1
-	})
 	regAW(k, "GetFinalPathNameByHandle", func(e *Emu, w bool) uint64 {
 		fo := e.fileObj(e.Arg(0))
 		if fo == nil || fo.host == "" {
 			return e.fail(errInvalidHandle)
 		}
-		p := e.fs.toWin(fo.host)
-		if e.Arg32(3)&0xF == 0 {
+		p := e.finalPath(fo)
+		switch e.Arg32(3) &^ 8 { // FILE_NAME_OPENED
+		case 0: // VOLUME_NAME_DOS
 			p = `\\?\` + p
+		case 1: // VOLUME_NAME_GUID
+			v, ok := volumeOfDrive(p[:2])
+			if !ok {
+				return e.fail(errPathNotFound)
+			}
+			p = v.guid + strings.TrimPrefix(p[2:], `\`)
+		case 2: // VOLUME_NAME_NT
+			p = e.nativePath(p)
+		case 4: // VOLUME_NAME_NONE
+			p = p[2:]
+		default:
+			return e.fail(errInvalidParameter)
 		}
 		return e.putStr(w, e.Arg(1), e.Arg32(2), p)
 	})
@@ -985,7 +780,7 @@ func init() {
 			return attrArchive
 		}
 		h := e.fs.toHost(name)
-		st, err := os.Stat(h)
+		st, err := lstatWin(h)
 		if err != nil {
 			e.SetLastError(winErrPath(err, h))
 			return invalidAttrs
@@ -994,7 +789,7 @@ func init() {
 	})
 	regAW(k, "GetFileAttributesEx", func(e *Emu, w bool) uint64 {
 		h := e.fs.toHost(e.strArg(0, w))
-		st, err := os.Stat(h)
+		st, err := lstatWin(h)
 		if err != nil {
 			return e.fail(winErrPath(err, h))
 		}
@@ -1018,21 +813,14 @@ func init() {
 		if _, err := os.Stat(h); err != nil {
 			return e.fail(winErrPath(err, h))
 		}
-		e.setAttrs(h, e.Arg32(1))
+		if err := e.setAttrs(h, e.Arg32(1)); err != nil {
+			return e.fail(winErr(err))
+		}
 		return 1
 	})
 	regAW(k, "DeleteFile", func(e *Emu, w bool) uint64 {
-		h := e.fs.toHost(e.strArg(0, w))
-		st, err := os.Lstat(h)
-		if err != nil {
-			return e.fail(winErrPath(err, h))
-		}
-		if st.IsDir() {
-			return e.fail(errAccessDenied)
-		}
-		hostFdc.forget(h)
-		if err := os.Remove(h); err != nil {
-			return e.fail(winErr(err))
+		if code := e.deleteFile(e.fs.toHost(e.strArg(0, w))); code != 0 {
+			return e.fail(code)
 		}
 		return 1
 	})
@@ -1058,18 +846,23 @@ func init() {
 	})
 	regAW(k, "RemoveDirectory", func(e *Emu, w bool) uint64 {
 		h := e.fs.toHost(e.strArg(0, w))
-		st, err := os.Lstat(h)
+		st, err := lstatWin(h)
 		if err != nil {
 			return e.fail(winErrPath(err, h))
 		}
-		if !st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+		link := st.Mode()&os.ModeSymlink != 0
+		if !st.IsDir() && !(link && reparseTag(st, h) == tagMountPoint) {
 			return e.fail(267) // ERROR_DIRECTORY
 		}
-		if err := syscall.Rmdir(h); err != nil {
-			if st.Mode()&os.ModeSymlink != 0 {
-				os.Remove(h)
-				return 1
-			}
+		if e.k.files.check(h, accessDelete, fileShareAll) {
+			return e.fail(errSharing)
+		}
+		if link {
+			err = os.Remove(h)
+		} else {
+			err = syscall.Rmdir(h)
+		}
+		if err != nil {
 			return e.fail(winErr(err))
 		}
 		return 1
@@ -1087,6 +880,12 @@ func init() {
 		}
 		if _, err := os.Lstat(hd); err == nil && flags&1 == 0 && !strings.EqualFold(hs, hd) {
 			return e.fail(errAlreadyExists)
+		}
+		if e.k.files.check(hs, accessDelete, fileShareAll) {
+			return e.fail(errSharing)
+		}
+		if !sameFile(hs, hd) && e.k.files.check(hd, accessDelete, fileShareAll) {
+			return e.fail(errAccessDenied) // the target is open without FILE_SHARE_DELETE
 		}
 		hostFdc.forget(hd)
 		if err := os.Rename(hs, hd); err != nil {
@@ -1110,8 +909,8 @@ func init() {
 		if _, err := os.Stat(hd); err == nil && e.Arg32(2) != 0 {
 			return e.fail(errFileExists)
 		}
-		if err := copyFile(hs, hd); err != nil {
-			return e.fail(winErrPath(err, hs))
+		if code := e.copyFile(hs, hd); code != 0 {
+			return e.fail(code)
 		}
 		return 1
 	})
@@ -1120,15 +919,15 @@ func init() {
 		if _, err := os.Stat(hd); err == nil && e.Arg32(5)&1 != 0 {
 			return e.fail(errFileExists)
 		}
-		if err := copyFile(hs, hd); err != nil {
-			return e.fail(winErrPath(err, hs))
+		if code := e.copyFile(hs, hd); code != 0 {
+			return e.fail(code)
 		}
 		return 1
 	})
 	reg(k, "CopyFile2", func(e *Emu) uint64 {
 		hs, hd := e.fs.toHost(e.WStr(e.Arg(0))), e.fs.toHost(e.WStr(e.Arg(1)))
-		if err := copyFile(hs, hd); err != nil {
-			return 0x80070000 | uint64(winErrPath(err, hs))
+		if code := e.copyFile(hs, hd); code != 0 {
+			return 0x80070000 | uint64(code)
 		}
 		return 0
 	})
@@ -1139,13 +938,8 @@ func init() {
 		return 1
 	})
 	regAW(k, "CreateSymbolicLink", func(e *Emu, w bool) uint64 {
-		target := e.strArg(1, w)
-		t := strings.ReplaceAll(target, `\`, "/")
-		if len(target) > 1 && target[1] == ':' || strings.HasPrefix(target, `\`) {
-			t = e.fs.toHost(target)
-		}
-		if err := os.Symlink(t, e.fs.toHost(e.strArg(0, w))); err != nil {
-			return e.fail(winErr(err))
+		if code := e.createSymlink(e.strArg(0, w), e.strArg(1, w), e.Arg32(2)); code != 0 {
+			return e.fail(code)
 		}
 		return 1
 	})
@@ -1154,7 +948,7 @@ func init() {
 		if fo == nil {
 			return e.failH(code)
 		}
-		e.writeFindData(e.Arg(1), fo.entries[0], fo.names[0], w)
+		e.writeFindData(e.Arg(1), fo, 0, w)
 		fo.idx = 1
 		return e.handles.add(fo)
 	})
@@ -1165,7 +959,7 @@ func init() {
 		}
 		if e.Arg32(3) == 1 { // FindExSearchLimitToDirectories: advisory only
 		}
-		e.writeFindData(e.Arg(2), fo.entries[0], fo.names[0], w)
+		e.writeFindData(e.Arg(2), fo, 0, w)
 		fo.idx = 1
 		return e.handles.add(fo)
 	})
@@ -1177,7 +971,7 @@ func init() {
 		if fo.idx >= len(fo.entries) {
 			return e.fail(errNoMoreFiles)
 		}
-		e.writeFindData(e.Arg(1), fo.entries[fo.idx], fo.names[fo.idx], w)
+		e.writeFindData(e.Arg(1), fo, fo.idx, w)
 		fo.idx++
 		return 1
 	})
@@ -1403,12 +1197,9 @@ func init() {
 	reg(k, "AreFileApisANSI", retTrue)
 	reg(k, "SetFileApisToANSI", retZero)
 	reg(k, "SetFileApisToOEM", retZero)
-	reg(k, "DeviceIoControl", func(e *Emu) uint64 { return e.fail(errNotSupported) })
 	reg(k, "GetBinaryTypeW", func(e *Emu) uint64 { e.Mem.W32(e.Arg(1), 6); return 1 })
 	reg(k, "Wow64DisableWow64FsRedirection", retTrue)
 	reg(k, "Wow64RevertWow64FsRedirection", retTrue)
-	reg(k, "ReadDirectoryChangesW", func(e *Emu) uint64 { return e.fail(errNotSupported) })
-	reg(k, "FindFirstChangeNotificationW", func(e *Emu) uint64 { return e.failH(errNotSupported) })
 
 	// ---- handles ----
 	reg(k, "GetHandleInformation", func(e *Emu) uint64 {
@@ -1440,14 +1231,17 @@ func init() {
 			return e.fail(errInvalidHandle)
 		}
 		avail := uint32(0)
-		if isOSPipe(fo) {
-			if inputReady(fo.f) {
-				avail = 1
-			}
-		} else if fo.pipe != nil {
+		switch {
+		case fo.pipe != nil:
 			n, _ := fo.pipe.state()
 			avail = uint32(n)
-		} else if fo.console == 1 && e.con.kbhit() {
+		case fo.in != nil && fo.in.wait && !fo.in.tty:
+			n, eof := fo.in.available()
+			if eof {
+				return e.fail(errBrokenPipe)
+			}
+			avail = uint32(n)
+		case fo.console == 1 && e.con.kbhit():
 			avail = 1
 		}
 		if e.Arg(4) != 0 {
@@ -1484,6 +1278,9 @@ func (e *Emu) stdHandle(i int) uint64 {
 }
 
 func (e *Emu) statObj(fo *fileObj) (os.FileInfo, error) {
+	if fo.link {
+		return lstatWin(fo.host)
+	}
 	if fo.f != nil {
 		if fo.console != 0 {
 			return fo.f.Stat()
@@ -1505,10 +1302,12 @@ func (nulInfo) ModTime() time.Time { return time.Now() }
 func (nulInfo) IsDir() bool        { return false }
 func (nulInfo) Sys() any           { return nil }
 
-func (e *Emu) setAttrs(host string, a uint32) {
+// setAttrs applies FILE_ATTRIBUTE_READONLY and, where the host has such a
+// mark, FILE_ATTRIBUTE_HIDDEN; the other attributes are not kept.
+func (e *Emu) setAttrs(host string, a uint32) error {
 	st, err := os.Stat(host)
 	if err != nil {
-		return
+		return err
 	}
 	mode := st.Mode().Perm()
 	if a&attrReadonly != 0 {
@@ -1516,7 +1315,12 @@ func (e *Emu) setAttrs(host string, a uint32) {
 	} else {
 		mode |= 0o200
 	}
-	os.Chmod(host, mode)
+	if mode != st.Mode().Perm() {
+		if err := os.Chmod(host, mode); err != nil {
+			return err
+		}
+	}
+	return setHostHidden(host, st, a&attrHidden != 0)
 }
 
 // winErrPath distinguishes file-not-found and path-not-found.
@@ -1528,6 +1332,50 @@ func winErrPath(err error, host string) uint32 {
 		}
 	}
 	return c
+}
+
+// deleteFile implements DeleteFile for the host path h.
+func (e *Emu) deleteFile(h string) uint32 {
+	st, err := lstatWin(h)
+	if err != nil {
+		return winErrPath(err, h)
+	}
+	if st.IsDir() {
+		return errAccessDenied
+	}
+	if e.k.files.check(h, accessDelete, fileShareAll) {
+		return errSharing
+	}
+	hostFdc.forget(h)
+	if err := os.Remove(h); err != nil {
+		return winErr(err)
+	}
+	return 0
+}
+
+// sameFile reports whether two paths name one file (or link).
+func sameFile(a, b string) bool {
+	sa, err1 := os.Lstat(a)
+	sb, err2 := os.Lstat(b)
+	return err1 == nil && err2 == nil && os.SameFile(sa, sb)
+}
+
+// copyFile implements CopyFile for host paths.
+func (e *Emu) copyFile(src, dst string) uint32 {
+	if e.k.files.check(followLink(src), genericRead, fileShareAll) || e.k.files.check(followLink(dst), genericWrite, fileShareAll) {
+		return errSharing
+	}
+	if err := copyFile(src, dst); err != nil {
+		return winErrPath(err, src)
+	}
+	return 0
+}
+
+func followLink(p string) string {
+	if t, err := filepath.EvalSymlinks(p); err == nil {
+		return t
+	}
+	return p
 }
 
 func copyFile(src, dst string) error {

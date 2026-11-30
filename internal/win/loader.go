@@ -42,6 +42,7 @@ type Module struct {
 
 	pdata, pdataSize uint64
 
+	deps       []*Module // imported modules
 	initDone   bool
 	noThreadCB bool
 	refs       int
@@ -157,83 +158,11 @@ func normDLL(name string) string {
 	if i := strings.LastIndexAny(n, `\/`); i >= 0 {
 		n = n[i+1:]
 	}
-	if !strings.Contains(n, ".") {
-		n += ".dll"
-	}
-	return lower(n)
-}
-
-// findNativeDLL searches the application directory, the prefix's system32
-// and the working directory (system32Only: system32 alone).
-func (e *Emu) findNativeDLL(name string, system32Only bool) string {
-	var dirs []string
-	if !system32Only {
-		dirs = append(dirs, filepath.Dir(e.exeHost))
-	}
-	if e.fs != nil {
-		dirs = append(dirs, filepath.Join(e.fs.driveC, "windows", "system32"))
-		if !system32Only {
-			dirs = append(dirs, e.fs.hostCwd())
-		}
-	}
-	for _, d := range dirs {
-		ents, err := os.ReadDir(d)
-		if err != nil {
-			continue
-		}
-		for _, en := range ents {
-			if lower(en.Name()) == name && !en.IsDir() {
-				return filepath.Join(d, en.Name())
-			}
-		}
-	}
-	return ""
+	return lower(dllFileName(n))
 }
 
 // LoadDLL loads (or returns an already loaded) module by name.
-func (e *Emu) LoadDLL(name string) (*Module, error) { return e.loadDLL(name, false) }
-
-// loadDLL is LoadDLL; system32Only restricts the search for a native DLL
-// given by name only to the system directory.
-func (e *Emu) loadDLL(name string, system32Only bool) (*Module, error) {
-	key := normDLL(name)
-	if m := e.modByName[key]; m != nil {
-		return m, nil
-	}
-	alwaysBuiltin := builtinOnly[key] || strings.HasPrefix(key, "api-ms-") || strings.HasPrefix(key, "ext-ms-")
-	if strings.ContainsAny(name, `\/`) && !alwaysBuiltin {
-		// explicit path
-		host := e.fs.toHost(name)
-		if st, err := os.Stat(host); err == nil && !st.IsDir() {
-			return e.loadNativeFile(host)
-		}
-	}
-	if !alwaysBuiltin {
-		if p := e.findNativeDLL(key, system32Only); p != "" {
-			return e.loadNativeFile(p)
-		}
-	}
-	canon, _ := canonicalBuiltin(key)
-	if strings.HasPrefix(canon, "api-ms-") || strings.HasPrefix(canon, "ext-ms-") {
-		return e.makeBuiltin(key, nil, true), nil
-	}
-	if t := registry[canon]; t != nil {
-		m := e.modByName[canon]
-		if m == nil {
-			m = e.makeBuiltin(canon, t, false)
-		}
-		e.modByName[key] = m
-		return m, nil
-	}
-	if builtinOnly[key] {
-		// known system DLL without a table: provide an empty builtin
-		// (a fresh table: the registry is only written by init, other
-		// processes read it concurrently)
-		return e.makeBuiltin(key, &apiTable{name: key, funcs: map[string]*apiDef{}, ords: map[uint32]string{}}, false), nil
-	}
-	return nil, fmt.Errorf("%s not found (put the DLL next to the .exe or into %s)", name,
-		filepath.Join(e.fs.driveC, "windows", "system32"))
-}
+func (e *Emu) LoadDLL(name string) (*Module, error) { return e.loadDLL(name, nil) }
 
 // ---------------------------------------------------------------------------
 // builtin images
@@ -388,7 +317,9 @@ func (e *Emu) makeBuiltin(name string, t *apiTable, apiset bool) *Module {
 func (e *Emu) registerModule(m *Module) {
 	m.loadOrder = len(e.modules)
 	e.modules = append(e.modules, m)
-	e.modByName[normDLL(m.Name)] = m
+	if key := lower(m.Name); e.modByName[key] == nil { // found by base name: the first one
+		e.modByName[key] = m
+	}
 	if e.peb != 0 {
 		e.addLdrEntry(m)
 	}
@@ -397,7 +328,7 @@ func (e *Emu) registerModule(m *Module) {
 // ---------------------------------------------------------------------------
 // export lookup
 
-var apisetOrder = []string{dK32, dNt, dAdv, dUcrt, "bcryptprimitives.dll", dUser, "synchronization.dll"}
+var apisetOrder = []string{dK32, dNt, dAdv, dUcrt, "bcryptprimitives.dll", dUser, "synchronization.dll", "shlwapi.dll", "ole32.dll"}
 
 // GetExport resolves name (or "#ord") in module m. ok=false if not found.
 func (e *Emu) GetExport(m *Module, name string, ord uint32, byOrd bool) (uint64, bool) {
@@ -458,15 +389,16 @@ func (e *Emu) resolveImport(m *Module, dllName, name string, ord uint32, byOrd b
 	}
 	if m.Native {
 		if byOrd {
-			return 0, fmt.Errorf("ordinal %d not found in %s", ord, m.Name)
+			return 0, &dllError{errProcNotFound, fmt.Errorf("ordinal %d not found in %s", ord, m.Name)}
 		}
-		return 0, fmt.Errorf("%s not found in %s", name, m.Name)
+		return 0, &dllError{errProcNotFound, fmt.Errorf("%s not found in %s", name, m.Name)}
 	}
 	fname := name
 	if byOrd {
 		fname = fmt.Sprintf("#%d", ord)
 	}
 	dll := strings.TrimSuffix(lower(dllName), ".dll")
+	e.loadLog("import %s!%s has no implementation", dll, fname)
 	return e.stub(dll, fname, func(e *Emu) uint64 {
 		return e.unimplemented(dll, fname)
 	}), nil
@@ -495,19 +427,20 @@ func (e *Emu) loadNativeFile(hostPath string) (*Module, error) {
 	if err != nil {
 		return nil, err
 	}
-	m, err := e.loadNative(filepath.Base(hostPath), data)
+	n, ntls := len(e.modules), len(e.tlsModules)
+	m, err := e.loadNative(hostPath, e.fs.toWin(hostPath), data)
 	if err != nil {
+		e.dropModules(n, ntls)
 		return nil, fmt.Errorf("%s: %w", filepath.Base(hostPath), err)
 	}
-	m.HostPath = hostPath
-	m.WinPath = e.fs.toWin(hostPath)
 	return m, nil
 }
 
-func (e *Emu) loadNative(name string, data []byte) (*Module, error) {
+func (e *Emu) loadNative(hostPath, winPath string, data []byte) (*Module, error) {
+	name := filepath.Base(hostPath)
 	f, err := pe.Parse(data)
 	if err != nil {
-		return nil, err
+		return nil, &dllError{193, err} // ERROR_BAD_EXE_FORMAT
 	}
 	size := uint64(f.SizeOfImage)
 	base := f.ImageBase
@@ -528,7 +461,7 @@ func (e *Emu) loadNative(name string, data []byte) (*Module, error) {
 			return nil, err
 		}
 	}
-	m := &Module{Name: name, Base: r.Base, Size: r.Size, Native: true, PE: f,
+	m := &Module{Name: name, HostPath: hostPath, WinPath: winPath, Base: r.Base, Size: r.Size, Native: true, PE: f,
 		exports: map[string]uint64{}, ordinals: map[uint32]uint64{}, forward: map[string]string{}, ordFwd: map[uint32]string{}}
 	// headers
 	hs := uint64(f.SizeOfHeaders)
@@ -656,6 +589,7 @@ func (e *Emu) resolveImports(m *Module) error {
 		if err != nil {
 			return err
 		}
+		m.deps = append(m.deps, dm)
 		if ilt == 0 {
 			ilt = iat
 		}
@@ -766,18 +700,9 @@ func (e *Emu) initModule(m *Module) error {
 		return nil
 	}
 	m.initDone = true
-	// dependencies
-	if d := m.PE.Dirs[pe.DirImport]; d.Size != 0 {
-		for p := m.Base + uint64(d.VA); ; p += 20 {
-			nameRVA := e.Mem.R32(p + 12)
-			if nameRVA == 0 {
-				break
-			}
-			if dm := e.modByName[normDLL(e.Mem.CStr(m.Base+uint64(nameRVA)))]; dm != nil {
-				if err := e.initModule(dm); err != nil {
-					return err
-				}
-			}
+	for _, dm := range m.deps {
+		if err := e.initModule(dm); err != nil {
+			return err
 		}
 	}
 	if m == e.exe {

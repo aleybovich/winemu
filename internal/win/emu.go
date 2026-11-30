@@ -68,6 +68,19 @@ type Thread struct {
 	waitHint     time.Time // earliest due time of waited-on timers (scheduling hint only)
 	waitHost     bool      // waits on host-completed work (blockHost): polled, never "forever"
 
+	// a blocking I/O call CancelSynchronousIo and CancelIoEx can end (syncio.go)
+	ioObj    any
+	ioOv     uint64
+	ioCancel bool
+	hread    *hostRead // the host read it waits for (hostinput.go)
+	hopen    *fifoOpen // the open of a host FIFO it waits for
+	mayPark  bool      // the current call may wait in createFile
+	fread    []byte    // what an fread that waits for more has got
+
+	apcs     []apcCall    // queued user APCs (apc.go)
+	errInfo  uint64       // IErrorInfo of SetErrorInfo
+	onReturn []func(*Emu) // ...WhenCallbackReturns actions (threadpool.go)
+
 	suspend    int
 	start      uint64
 	callFrames []callFrame
@@ -97,6 +110,7 @@ type Emu struct {
 	modules   []*Module
 	modByName map[string]*Module
 	exe       *Module
+	dll       dllSearch // dllsearch.go
 
 	hle        []*hleEntry
 	stubCache  map[string]uint64
@@ -142,6 +156,7 @@ type Emu struct {
 	vectored        []uint64
 	unhandledFilter uint64
 	funcTables      []dynFuncTable
+	growTables      map[uint64]dynFuncTable // growable ones, by handle (smallapi.go)
 
 	warned map[string]bool
 	tr     *tracer
@@ -154,6 +169,7 @@ type Emu struct {
 	proc *Process
 
 	// per-process wait state (formerly package globals)
+	tp         *tpState // thread-pool objects (threadpool.go)
 	cvWaiters  map[uint64][]*cvWaiter
 	cvByThread map[*Thread]*cvWaiter
 	addrWait   map[*Thread]uint64
@@ -201,6 +217,7 @@ func newEmu(opt Options, k *Kernel, pid, parent uint32) *Emu {
 	e.idleTimer.Stop()
 	e.proc = k.newProcess(e, pid, parent)
 	e.handles = newHandles()
+	e.handles.p = e.proc
 	if opt.Trace {
 		e.tr = &tracer{}
 	}
@@ -295,6 +312,9 @@ func (e *Emu) callHLE(h *hleEntry) (r uint64) {
 					Msg:    fmt.Sprintf("in %s!%s: %v", h.dll, h.name, v)})
 			case processExit, threadExit, contextRestored, threadGone, *cpu.Exception, *guestException:
 				panic(x)
+			case streamBlocked:
+				v.blocked()
+				r = 0
 			default:
 				panic(fmt.Sprintf("internal error in %s!%s: %v\n%s", h.dll, h.name, x, debug.Stack()))
 			}
@@ -421,6 +441,9 @@ func (e *Emu) schedule(owner *Thread, wantSP uint64) {
 		if e.proc.killReq.Load() { // TerminateProcess from another process
 			panic(processExit{code: e.proc.killCode.Load()})
 		}
+		if e.proc.ctrl.pend.Load() { // console control events
+			e.startCtrl()
+		}
 		if owner != nil {
 			if owner.parked && owner.CPU.R[cpu.RSP] == wantSP {
 				owner.parked = false
@@ -523,7 +546,7 @@ func (e *Emu) idle(g0 uint64, now time.Time) {
 		}
 		return
 	}
-	e.proc.setBlocked(true)
+	e.proc.setBlocked(!e.awaitsCtrl())
 	if e.blockedSince.IsZero() || e.blockedGen != g0 {
 		e.blockedSince, e.blockedGen = now, g0
 	} else if now.Sub(e.blockedSince) > 2*time.Second && e.proc.deadlockVictim() {
@@ -533,22 +556,6 @@ func (e *Emu) idle(g0 uint64, now time.Time) {
 	}
 	e.idleSleep(g0, e.pollDelay)
 	e.pollDelay = min(2*e.pollDelay, 10*time.Millisecond)
-}
-
-// hostWait blocks this process's goroutine (all its threads) until cond is
-// true, waking on kernel notifications; used where a guest call must block
-// like a host read would. It honours TerminateProcess.
-func (e *Emu) hostWait(cond func() bool) {
-	for {
-		if e.proc.killReq.Load() {
-			panic(processExit{code: e.proc.killCode.Load()})
-		}
-		g0 := e.k.gen.Load()
-		if cond() {
-			return
-		}
-		e.idleSleep(g0, 10*time.Millisecond)
-	}
 }
 
 func (e *Emu) dumpThreads() {
@@ -604,6 +611,7 @@ func (e *Emu) finishThread(t *Thread, code uint32) {
 	t.exited = true
 	t.exitCode = code
 	t.gone.Store(true)
+	t.dropHostRead()
 	e.k.notify()
 }
 
@@ -650,6 +658,7 @@ func (e *Emu) endWait() (timedOut bool) {
 	t.waitDeadline = time.Time{}
 	t.waitHint = time.Time{}
 	t.waitHost = false
+	t.ioObj, t.ioOv, t.ioCancel = nil, 0, false
 	return
 }
 
@@ -723,6 +732,7 @@ func (e *Emu) initSpecialThunks() {
 	e.bootThunk = e.stub("winemu", "__thread_start", func(e *Emu) uint64 {
 		t := e.Cur
 		e.threadAttach(t)
+		e.runAPCs() // queued before the thread began to run
 		c := t.CPU
 		c.R[cpu.RCX] = t.param
 		c.RIP = t.start
@@ -879,4 +889,5 @@ func (e *Emu) Interrupted() {
 	if e.con != nil {
 		e.con.restore()
 	}
+	e.k.restoreTerminal()
 }

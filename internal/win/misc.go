@@ -344,11 +344,6 @@ func init() {
 		}
 		return uint64(e.Mem.R32(e.Arg(0) - 4))
 	})
-	reg(ol, "VariantInit", func(e *Emu) uint64 { e.Mem.Fill(e.Arg(0), 0, 24); return 0 })
-	reg(ol, "VariantClear", func(e *Emu) uint64 { e.Mem.Fill(e.Arg(0), 0, 24); return 0 })
-	reg(ol, "SetErrorInfo", retZero)
-	reg(ol, "GetErrorInfo", func(e *Emu) uint64 { e.Mem.W64(e.Arg(1), 0); return 1 })
-
 	// ---- misc small DLLs ----
 	regAW("version.dll", "GetFileVersionInfoSize", func(e *Emu, w bool) uint64 { return e.fail(1813) })
 	regAW("version.dll", "GetFileVersionInfo", func(e *Emu, w bool) uint64 { return e.fail(1813) })
@@ -370,19 +365,6 @@ func init() {
 	reg("winmm.dll", "PlaySoundW", retZero)
 	reg("iphlpapi.dll", "GetAdaptersAddresses", func(e *Emu) uint64 { return 232 })
 	reg("iphlpapi.dll", "GetAdaptersInfo", func(e *Emu) uint64 { return 232 })
-	reg("shlwapi.dll", "PathFileExistsW", func(e *Emu) uint64 {
-		_, err := os.Stat(e.fs.toHost(e.WStr(e.Arg(0))))
-		return b2u(err == nil)
-	})
-	reg("shlwapi.dll", "PathFileExistsA", func(e *Emu) uint64 {
-		_, err := os.Stat(e.fs.toHost(e.CStr(e.Arg(0))))
-		return b2u(err == nil)
-	})
-	reg("shlwapi.dll", "PathIsRelativeW", func(e *Emu) uint64 {
-		p := e.WStr(e.Arg(0))
-		return b2u(!(len(p) > 1 && p[1] == ':' || strings.HasPrefix(p, `\`)))
-	})
-
 	// ---- ntdll extras ----
 	n := dNt
 	reg(n, "RtlInitUnicodeString", func(e *Emu) uint64 {
@@ -445,7 +427,7 @@ func init() {
 	reg(n, "NtSetInformationProcess", retZero)
 	reg(n, "LdrGetDllHandle", func(e *Emu) uint64 {
 		name := e.Mem.WStrN(e.Mem.R64(e.Arg(2)+8), int(e.Mem.R16(e.Arg(2))/2))
-		if m := e.modByName[normDLL(name)]; m != nil {
+		if m := e.loadedModule(name); m != nil {
 			e.Mem.W64(e.Arg(3), m.Base)
 			return 0
 		}
@@ -465,6 +447,7 @@ func init() {
 			addr, ok = e.GetExport(m, "", e.Arg32(2), true)
 		}
 		if !ok {
+			e.loadLog("LdrGetProcedureAddress(%s) failed", m.Name)
 			return 0xC0000139
 		}
 		e.Mem.W64(e.Arg(3), addr)

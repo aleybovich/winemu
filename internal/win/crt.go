@@ -14,10 +14,12 @@ import (
 type CRT struct {
 	e *Emu
 
-	files map[uint64]*cfile
-	fds   map[int]*fdEntry
-	iob   uint64
-	stdH  [3]uint64
+	files       map[uint64]*cfile
+	fds         map[int]*fdEntry
+	iob         uint64
+	stdH        [3]uint64
+	mark        streamMark // crt_stdio.go
+	ctrlHandler bool       // signal() has registered its console control handler
 
 	cmdA, cmdW              uint64
 	argc, argv, wargv       uint64 // addresses of the globals
@@ -195,6 +197,8 @@ func errnoFromWin(code uint32) int {
 	case errFileNotFound, errPathNotFound, errModNotFound:
 		return enoent
 	case errAccessDenied:
+		return eacces
+	case errSharing, errLockViolation:
 		return eacces
 	case errFileExists, errAlreadyExists:
 		return eexist
@@ -465,8 +469,31 @@ func init() {
 	regData(dMsvc, "__wargv", 8, func(e *Emu, a uint64) { e.crt.buildArgs(); e.Mem.W64(a, e.Mem.R64(e.crt.wargv)) })
 	regData(dMsvc, "_environ", 8, func(e *Emu, a uint64) { e.crt.buildEnv(); e.Mem.W64(a, e.Mem.R64(e.crt.environ)) })
 	regData(dMsvc, "_wenviron", 8, func(e *Emu, a uint64) { e.crt.buildEnv(); e.Mem.W64(a, e.Mem.R64(e.crt.wenviron)) })
-	regData(dMsvc, "_fmode", 4, func(e *Emu, a uint64) {})
-	regData(dMsvc, "_commode", 4, func(e *Emu, a uint64) {})
+	// the variables themselves, also behind __p__fmode, _set_fmode, ...
+	regData(dMsvc, "_fmode", 4, func(e *Emu, a uint64) {
+		e.Mem.W32(a, e.Mem.R32(e.crt.fmode))
+		e.crt.fmode = a
+	})
+	regData(dMsvc, "_commode", 4, func(e *Emu, a uint64) {
+		e.Mem.W32(a, e.Mem.R32(e.crt.commode))
+		e.crt.commode = a
+	})
+	// raw command lines
+	cmdA := func(e *Emu) uint64 { return e.callAPI(dK32, "GetCommandLineA") }
+	cmdW := func(e *Emu) uint64 { return e.callAPI(dK32, "GetCommandLineW") }
+	regData(dMsvc, "_acmdln", 8, func(e *Emu, a uint64) { e.Mem.W64(a, cmdA(e)) })
+	regData(dMsvc, "_wcmdln", 8, func(e *Emu, a uint64) { e.Mem.W64(a, cmdW(e)) })
+	ptrTo := func(v func(e *Emu) uint64) Fn {
+		return func(e *Emu) uint64 {
+			a := e.heapAllocRaw(8)
+			e.Mem.W64(a, v(e))
+			return a
+		}
+	}
+	reg(u, "__p__acmdln", ptrTo(cmdA))
+	reg(u, "__p__wcmdln", ptrTo(cmdW))
+	// __lconv_init points the CRT at its "C" locale lconv, which newCRT built
+	reg(dMsvc, "__lconv_init", retZero)
 	regData(dMsvc, "__initenv", 8, func(e *Emu, a uint64) { e.crt.buildEnv(); e.Mem.W64(a, e.Mem.R64(e.crt.environ)) })
 	regData(dMsvc, "__winitenv", 8, func(e *Emu, a uint64) { e.crt.buildEnv(); e.Mem.W64(a, e.Mem.R64(e.crt.wenviron)) })
 	regData(dMsvc, "_iob", 48*3, func(e *Emu, a uint64) { e.crt.aliasIob(a) })
@@ -505,7 +532,7 @@ func init() {
 	reg(u, "_set_fmode", func(e *Emu) uint64 { e.Mem.W32(e.crt.fmode, e.Arg32(0)); return 0 })
 	reg(u, "_get_fmode", func(e *Emu) uint64 { e.Mem.W32(e.Arg(0), e.Mem.R32(e.crt.fmode)); return 0 })
 	reg(u, "_initterm", func(e *Emu) uint64 {
-		for p := e.Arg(0); p < e.Arg(1); p += 8 {
+		for p, end := e.Arg(0), e.Arg(1); p < end; p += 8 {
 			if fn := e.Mem.R64(p); fn != 0 {
 				e.CallGuest(fn)
 			}
@@ -513,7 +540,7 @@ func init() {
 		return 0
 	})
 	reg(u, "_initterm_e", func(e *Emu) uint64 {
-		for p := e.Arg(0); p < e.Arg(1); p += 8 {
+		for p, end := e.Arg(0), e.Arg(1); p < end; p += 8 {
 			if fn := e.Mem.R64(p); fn != 0 {
 				if r := uint32(e.CallGuest(fn)); r != 0 {
 					return uint64(r)
@@ -815,28 +842,6 @@ func init() {
 	reg(u, "_putenv_s", func(e *Emu) uint64 { return putenv(e, e.CStr(e.Arg(0))+"="+e.CStr(e.Arg(1))) })
 	reg(u, "_wputenv_s", func(e *Emu) uint64 { return putenv(e, e.WStr(e.Arg(0))+"="+e.WStr(e.Arg(1))) })
 
-	// signals
-	reg(u, "signal", func(e *Emu) uint64 {
-		sig := int(e.ArgI(0))
-		old := e.crt.signals[sig]
-		e.crt.signals[sig] = e.Arg(1)
-		return old
-	})
-	reg(u, "raise", func(e *Emu) uint64 {
-		sig := int(e.ArgI(0))
-		h := e.crt.signals[sig]
-		switch {
-		case h == 1: // SIG_IGN
-			return 0
-		case h > 1:
-			e.crt.signals[sig] = 0
-			e.CallGuest(h, uint64(sig))
-			return 0
-		}
-		e.crt.flushAll()
-		e.exitProcess(3)
-		return 0
-	})
 	reg(u, "__pxcptinfoptrs", func(e *Emu) uint64 { return e.heapAllocRaw(8) })
 	reg(u, "__fpecode", func(e *Emu) uint64 { return e.heapAllocRaw(8) })
 

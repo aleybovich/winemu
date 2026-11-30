@@ -22,6 +22,21 @@ type FS struct {
 }
 
 func newFS(e *Emu, prefix string) (*FS, error) {
+	fs := fsAt(e, prefix)
+	for _, d := range []string{
+		"windows/system32", "windows/temp", "ProgramData", "Program Files", "Program Files (x86)",
+		"users/" + fs.user + "/AppData/Local/Temp", "users/" + fs.user + "/AppData/Roaming",
+		"users/" + fs.user + "/Documents", "users/" + fs.user + "/Desktop", "users/Public",
+	} {
+		if err := os.MkdirAll(filepath.Join(fs.driveC, filepath.FromSlash(d)), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return fs, nil
+}
+
+// fsAt is newFS without creating the directories of the prefix.
+func fsAt(e *Emu, prefix string) *FS {
 	if prefix == "" {
 		home, _ := os.UserHomeDir()
 		prefix = filepath.Join(home, ".winemu")
@@ -32,21 +47,12 @@ func newFS(e *Emu, prefix string) (*FS, error) {
 		user = "user"
 	}
 	fs := &FS{e: e, prefix: prefix, driveC: filepath.Join(prefix, "drive_c"), user: user}
-	for _, d := range []string{
-		"windows/system32", "windows/temp", "ProgramData", "Program Files", "Program Files (x86)",
-		"users/" + user + "/AppData/Local/Temp", "users/" + user + "/AppData/Roaming",
-		"users/" + user + "/Documents", "users/" + user + "/Desktop", "users/Public",
-	} {
-		if err := os.MkdirAll(filepath.Join(fs.driveC, filepath.FromSlash(d)), 0o755); err != nil {
-			return nil, err
-		}
-	}
 	wd, err := os.Getwd()
 	if err != nil {
 		wd = "/"
 	}
 	fs.cwd = fs.toWin(wd)
-	return fs, nil
+	return fs
 }
 
 func (fs *FS) hostCwd() string { return fs.toHost(fs.cwd) }

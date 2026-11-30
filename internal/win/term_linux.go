@@ -11,16 +11,24 @@ import (
 const (
 	ioctlGetTermios = syscall.TCGETS
 	ioctlSetTermios = syscall.TCSETS
+
+	ccDisabled = 0 // _POSIX_VDISABLE
 )
 
-func inputReady(f *os.File) bool {
-	fd := int(f.Fd())
-	s := newFdSet(fd)
-	s.set(fd)
-	if err := hostSelect(fd+1, s, nil, nil, &syscall.Timeval{}); err != nil {
-		return false
-	}
-	return s.isSet(fd)
+// ccNoSignals are the control characters a raw terminal does not act on:
+// they would stop the program.
+var ccNoSignals = []int{syscall.VSUSP}
+
+// flushInput discards the terminal's unread input.
+func flushInput(f *os.File) {
+	syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), 0x540B, 0) // TCFLSH, TCIFLUSH
+}
+
+// hostPending returns the number of bytes that can be read from f.
+func hostPending(f *os.File) (int, bool) {
+	var n int32
+	err := ioctl(f.Fd(), syscall.TIOCINQ, unsafe.Pointer(&n))
+	return int(n), err == nil
 }
 
 func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) error {

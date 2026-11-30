@@ -46,6 +46,10 @@ var pipeStatus = map[uint32]uint32{
 	errPipeNotConnected: statusPipeDisconnected,
 	errPipeListening:    statusPipeListening,
 	errOperationAborted: statusCancelled,
+	errHandleEOF:        0xC0000011,
+	errLockViolation:    0xC0000054,
+	errAccessDenied:     statusAccessDenied,
+	errInvalidParameter: statusInvalidParam,
 	errBadPipe:          statusInvalidPipeState,
 	errPipeBusy:         statusPipeBusy,
 }
@@ -138,6 +142,7 @@ type npEnd struct {
 	inst                        *npInst
 	server                      bool
 	readMsg, nowait, overlapped bool
+	access                      uint32 // access the handle was opened with
 	refs                        int
 	closed                      bool     // last handle closed
 	detached                    bool     // client cut off by DisconnectNamedPipe
@@ -340,7 +345,7 @@ func npConnectClient(k *Kernel, key string, access, flags uint32) (x *npEnd, cod
 	}
 	for _, in := range p.insts {
 		if in.state == npListening {
-			x = &npEnd{inst: in, overlapped: flags&fileFlagOverlapped != 0}
+			x = &npEnd{inst: in, overlapped: flags&fileFlagOverlapped != 0, access: access}
 			in.state, in.cli = npConnected, x
 			in.toSrv, in.toCli = npQueue{}, npQueue{}
 			return x, 0
@@ -397,14 +402,32 @@ func (e *Emu) setEventObj(o *eventObj, on bool) {
 	}
 }
 
-// ovComplete records a finished overlapped operation on x: OVERLAPPED,
-// event and, for an overlapped handle associated with a completion port, a
-// packet (not when hEvent's low bit is set, nor for an immediate success
-// (sync) after FILE_SKIP_COMPLETION_PORT_ON_SUCCESS).
-func (e *Emu) ovComplete(x *npEnd, ov uint64, code uint32, n int, sync bool) {
+// ovComplete records the end of the overlapped operation a: OVERLAPPED and
+// either the completion routine queued to the issuing thread, or the event
+// and, for an overlapped handle associated with a completion port, a packet
+// (not when hEvent's low bit is set, nor for an immediate success (sync)
+// after FILE_SKIP_COMPLETION_PORT_ON_SUCCESS).
+func (e *Emu) ovComplete(a *npOp, code uint32, n int, sync bool) {
+	x, ov := a.x, a.ov
 	st := ntStatusOfErr(code)
+	if a.nt != nil {
+		k := x.k()
+		k.mu.Lock()
+		port, key := x.port, x.key
+		if !x.overlapped || sync && x.skipPort {
+			port = nil
+		}
+		k.mu.Unlock()
+		e.ntCompleted(a.nt, a.t, st, n, port, key)
+		return
+	}
 	e.Mem.W64(ov+8, uint64(n))
 	e.Mem.W64(ov, uint64(st))
+	if a.routine != 0 {
+		e.queueAPC(a.t, a.routine, uint64(code), uint64(n), ov)
+		e.k.notify()
+		return
+	}
 	e.setEventObj(e.ovEvent(ov), true)
 	if e.Mem.R64(ov+24)&1 != 0 || !x.overlapped {
 		return
@@ -425,12 +448,15 @@ func (e *Emu) ovComplete(x *npEnd, ov uint64, code uint32, n int, sync bool) {
 // A pending overlapped operation is on x.pending (kernel lock) until it
 // completes or is cancelled (done; CancelIo completes it itself).
 type npOp struct {
-	x    *npEnd
-	ov   uint64
-	try  func(commit bool) (code uint32, n int, block bool)
-	e    *Emu    // issuing process (pending operations)
-	t    *Thread // issuing thread
-	done bool
+	x  *npEnd
+	ov uint64
+	// routine is the completion routine of ReadFileEx / WriteFileEx
+	routine uint64
+	nt      *ntIO // native call
+	try     func(commit bool) (code uint32, n int, block bool)
+	e       *Emu    // issuing process (pending operations)
+	t       *Thread // issuing thread
+	done    bool
 }
 
 func (a *npOp) ready() bool {
@@ -473,7 +499,7 @@ func (a *npOp) run(e *Emu) (poolAction, uint64, uint64, uint64) {
 	}
 	e.endWaitIf()
 	k.notify()
-	e.ovComplete(a.x, a.ov, code, n, false)
+	e.ovComplete(a, code, n, false)
 	return poolExit, 0, 0, 0
 }
 
@@ -485,21 +511,36 @@ func (a *npOp) returned(*Emu) {}
 // done turns the outcome into the API result.
 func (e *Emu) npDo(a *npOp, done func(code uint32, n int) uint64) uint64 {
 	k := a.x.k()
+	if e.ioCancelled() {
+		return done(errOperationAborted, 0)
+	}
 	k.mu.Lock()
 	code, n, block := a.try(true)
 	k.mu.Unlock()
 	if !block {
 		e.endWaitIf()
 		k.notify()
-		if a.ov != 0 && (code == 0 || code == errMoreData) {
-			e.ovComplete(a.x, a.ov, code, n, true)
+		if (a.ov != 0 || a.nt != nil) && (code == 0 || code == errMoreData) {
+			a.t = e.Cur
+			e.ovComplete(a, code, n, true)
+			if a.routine != 0 { // the routine reports the outcome
+				e.SetLastError(0)
+				return 1
+			}
 		}
 		return done(code, n)
 	}
-	if a.ov != 0 && a.x.overlapped {
-		e.Mem.W64(a.ov, statusPending)
-		e.Mem.W64(a.ov+8, 0)
-		e.setEventObj(e.ovEvent(a.ov), false)
+	if (a.ov != 0 || a.nt != nil) && a.x.overlapped {
+		if a.nt != nil {
+			e.Mem.W64(a.nt.iosb, statusPending)
+			if o, ok := e.handles.get(a.nt.event).(*eventObj); ok && a.nt.event != 0 {
+				e.setEventObj(o, false)
+			}
+		} else {
+			e.Mem.W64(a.ov, statusPending)
+			e.Mem.W64(a.ov+8, 0)
+			e.setEventObj(e.ovEvent(a.ov), false)
+		}
 		a.e, a.t = e, e.Cur
 		k.mu.Lock()
 		a.x.pending = append(a.x.pending, a)
@@ -510,9 +551,17 @@ func (e *Emu) npDo(a *npOp, done func(code uint32, n int) uint64) uint64 {
 			k.mu.Unlock()
 			return e.fail(errNotEnoughMemory)
 		}
+		if a.routine != 0 {
+			e.SetLastError(0)
+			return 1
+		}
 		return e.fail(errIOPending)
 	}
-	e.block(a.ready, infinite)
+	ov := a.ov
+	if a.nt != nil {
+		ov = a.nt.iosb
+	}
+	e.blockIO(a.x, ov, a.ready, false)
 	return 0
 }
 
@@ -525,14 +574,14 @@ func (e *Emu) npCancel(x *npEnd, t *Thread, ov uint64) int {
 	k.mu.Lock()
 	var hit []*npOp
 	for _, a := range slices.Clone(x.pending) {
-		if a.e == e && (t == nil || a.t == t) && (ov == 0 || a.ov == ov) {
+		if a.e == e && (t == nil || a.t == t) && (ov == 0 || a.ov == ov || a.nt != nil && (a.nt.iosb == ov || a.nt.ctx == ov)) {
 			a.unpend()
 			hit = append(hit, a)
 		}
 	}
 	k.mu.Unlock()
 	for _, a := range hit {
-		e.ovComplete(x, a.ov, errOperationAborted, 0, false)
+		e.ovComplete(a, errOperationAborted, 0, false)
 	}
 	if len(hit) > 0 {
 		k.notify() // the pool threads see done and exit
@@ -572,19 +621,21 @@ func (e *Emu) npResult(count uint64) func(code uint32, n int) uint64 {
 	}
 }
 
-func (e *Emu) npRead(x *npEnd, buf uint64, size uint32, nread, ov uint64) uint64 {
-	if nread != 0 {
-		e.Mem.W32(nread, 0)
+func (e *Emu) npRead(x *npEnd, c ioCall) uint64 {
+	if c.count != 0 {
+		e.Mem.W32(c.count, 0)
 	}
-	return e.npDo(e.npReadOp(x, buf, size, ov), e.npResult(nread))
+	a := e.npReadOp(x, c.buf, c.n, c.ov)
+	a.routine, a.nt = c.routine, c.nt
+	return e.npDo(a, e.npResult(c.count))
 }
 
-func (e *Emu) npWrite(x *npEnd, buf uint64, size uint32, nw, ov uint64) uint64 {
-	if nw != 0 {
-		e.Mem.W32(nw, 0)
+func (e *Emu) npWrite(x *npEnd, c ioCall) uint64 {
+	if c.count != 0 {
+		e.Mem.W32(c.count, 0)
 	}
-	data := e.Mem.ReadBytes(buf, int(size))
-	a := &npOp{x: x, ov: ov, try: func(commit bool) (uint32, int, bool) {
+	data := e.Mem.ReadBytes(c.buf, int(c.n))
+	a := &npOp{x: x, ov: c.ov, routine: c.routine, nt: c.nt, try: func(commit bool) (uint32, int, bool) {
 		if !commit {
 			return 0, 0, false
 		}
@@ -593,7 +644,7 @@ func (e *Emu) npWrite(x *npEnd, buf uint64, size uint32, nw, ov uint64) uint64 {
 		}
 		return 0, len(data), false
 	}}
-	return e.npDo(a, e.npResult(nw))
+	return e.npDo(a, e.npResult(c.count))
 }
 
 // npFlush waits until the other end has read everything written.

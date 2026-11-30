@@ -571,13 +571,15 @@ func init() {
 		e.Mem.Fill(e.Arg(0), byte(e.Arg(1)), n)
 		return e.Arg(0)
 	})
-	reg(u, "strxfrm", func(e *Emu) uint64 {
+	xfrm := func(e *Emu) uint64 {
 		b := e.Mem.CStrBytes(e.Arg(1))
 		if uint64(len(b)) < e.Arg(2) {
 			e.Mem.Write(e.Arg(0), append(b, 0))
 		}
 		return uint64(len(b))
-	})
+	}
+	reg(u, "strxfrm", xfrm)
+	reg(u, "_strxfrm_l", xfrm)
 
 	// ---- wide strings ----
 	reg(uv, "wcslen", func(e *Emu) uint64 { return e.wlen(e.Arg(0)) })
@@ -791,13 +793,16 @@ func init() {
 		e.Mem.WriteUnits(e.Arg(0), s)
 		return e.Arg(0)
 	})
-	reg(u, "wcsxfrm", func(e *Emu) uint64 {
+	wxfrm := func(e *Emu) uint64 {
 		s := e.Mem.WStrUnits(e.Arg(1))
-		if uint64(len(s)) < e.Arg(2) {
+		n := uint64(len(s))
+		if n < e.Arg(2) {
 			e.Mem.WriteUnits(e.Arg(0), append(s, 0))
 		}
-		return uint64(len(s))
-	})
+		return n
+	}
+	reg(u, "wcsxfrm", wxfrm)
+	reg(u, "_wcsxfrm_l", wxfrm)
 
 	// ---- numeric conversion ----
 	reg(u, "atoi", func(e *Emu) uint64 { return e.atoX(false, false) })

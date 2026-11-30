@@ -124,7 +124,6 @@ type ovOp struct {
 // ovlState is the per-process overlapped-I/O state (owned by its goroutine).
 type ovlState struct {
 	ops      []*ovOp
-	apcs     map[*Thread][]apcCall
 	poller   *netPoller
 	progress int // completions + recorded network events (poller cooldown)
 }

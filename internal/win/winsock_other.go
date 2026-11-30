@@ -12,11 +12,8 @@ type netState struct{}
 func (e *Emu) pollNet(time.Time)     {}
 func (e *Emu) netEventsActive() bool { return false }
 
-// alertWait: no overlapped sockets, so no completion routines to run.
-func (e *Emu) alertWait(_ bool, wait func() uint64) uint64 { return wait() }
-
-func (e *Emu) runAlertAPCs(bool) bool { return false }
-func (e *Emu) wakeOnAPC(bool)         {}
+// unlockedCall: no socket locks to release.
+func (e *Emu) unlockedCall(f func()) { f() }
 
 func (e *Emu) cancelSockIo(uint64, *Thread, uint64) (int, bool) { return 0, false }
 

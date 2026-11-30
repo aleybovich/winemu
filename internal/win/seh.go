@@ -734,7 +734,7 @@ func init() {
 		return old
 	})
 	reg(dK32, "UnhandledExceptionFilter", func(e *Emu) uint64 { return 1 })
-	reg(dNt+","+dVc+","+dMsvc+","+dUcrt, "__C_specific_handler", cSpecificHandler)
+	reg(dNt+","+dK32+","+dVc+","+dMsvc+","+dUcrt, "__C_specific_handler", cSpecificHandler)
 	reg(dVc+","+dUcrt, "_setjmp", setjmp)
 	reg(dMsvc+","+dVc+","+dUcrt, "_setjmpex", setjmp)
 	reg(dMsvc, "_setjmp", setjmp)

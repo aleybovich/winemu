@@ -125,15 +125,19 @@ func TestReadFileRegularOverlapped(t *testing.T) {
 		{5, 100, 100},
 		{mem.ChunkSize - 3, mem.ChunkSize + 9, mem.ChunkSize + 9},
 		{size - 10, 100, 10}, // short
-		{size, 10, 0},        // at EOF: TRUE, Internal 0 (plan.md CRT-fixes b)
+		{size, 10, 0},        // at EOF: ERROR_HANDLE_EOF
 		{size + 1000, 10, 0}, // beyond EOF: the same
 		{0, 0, 0},
 	} {
 		ov := overlapped(h, c.off)
-		if r := h.call(dK32, "ReadFile", fh, buf, uint64(c.n), 0, ov); r != 1 {
+		ret, st := uint64(1), uint64(0)
+		if c.n > 0 && c.want == 0 {
+			ret, st = 0, 0xC0000011
+		}
+		if r := h.call(dK32, "ReadFile", fh, buf, uint64(c.n), 0, ov); r != ret || r == 0 && h.lastError() != errHandleEOF {
 			t.Fatalf("ReadFile(off %d) = %d err %d", c.off, r, h.lastError())
 		}
-		if h.r64(ov) != 0 || h.r64(ov+8) != uint64(c.want) {
+		if h.r64(ov) != st || h.r64(ov+8) != uint64(c.want) {
 			t.Fatalf("ReadFile(off %d) Internal %#x InternalHigh %d, want 0, %d", c.off, h.r64(ov), h.r64(ov+8), c.want)
 		}
 		if c.want > 0 && !bytes.Equal(h.read(buf, c.want), content[c.off:c.off+uint64(c.want)]) {
@@ -164,13 +168,16 @@ func TestWriteFileRegular(t *testing.T) {
 			t.Fatalf("after WriteFile(%d) pos %d", n, p)
 		}
 	}
-	// OVERLAPPED: at an offset, past EOF (gap), and offset low 0xFFFFFFFF
-	// (no seek: current position)
-	for _, c := range []struct{ off, n uint64 }{{3, 5}, {uint64(len(want)) + 10, 4}, {0xFFFFFFFF, 6}} {
+	// OVERLAPPED: at an offset, past EOF (gap), at the current position
+	// (FILE_USE_FILE_POINTER_POSITION) and at the end (offset -1)
+	for _, c := range []struct{ off, n uint64 }{{3, 5}, {uint64(len(want)) + 10, 4}, {3, 2}, {^uint64(0) - 1, 4}, {^uint64(0), 6}} {
 		ov := overlapped(h, c.off)
 		at := c.off
-		if c.off == 0xFFFFFFFF {
+		switch c.off {
+		case ^uint64(0) - 1:
 			at = filePos(t, h, fh)
+		case ^uint64(0):
+			at = uint64(len(want))
 		}
 		if r := h.call(dK32, "WriteFile", fh, base, c.n, 0, ov); r != 1 || h.r64(ov) != 0 || h.r64(ov+8) != c.n {
 			t.Fatalf("WriteFile(off %#x) = %d Internal %#x InternalHigh %d", c.off, r, h.r64(ov), h.r64(ov+8))

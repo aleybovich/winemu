@@ -2,6 +2,7 @@ package win
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"strings"
@@ -68,6 +69,8 @@ func winErr(err error) uint32 {
 		err = se.Err
 	}
 	switch {
+	case errors.Is(err, errIOAborted):
+		return errOperationAborted
 	case errors.Is(err, syscall.ENOENT):
 		return errFileNotFound
 	case errors.Is(err, syscall.ENOTDIR):
@@ -88,6 +91,8 @@ func winErr(err error) uint32 {
 		return errBrokenPipe
 	case errors.Is(err, syscall.EINVAL):
 		return errInvalidParameter
+	case errors.Is(err, syscall.ELOOP):
+		return 1921 // ERROR_CANT_RESOLVE_FILENAME
 	}
 	return errAccessDenied
 }
@@ -311,7 +316,7 @@ func init() {
 		if e.Arg(0) == 0 {
 			return e.exe.Base
 		}
-		if m := e.modByName[normDLL(e.strArg(0, w))]; m != nil {
+		if m := e.loadedModule(e.strArg(0, w)); m != nil {
 			return m.Base
 		}
 		return e.fail(errModNotFound)
@@ -324,7 +329,7 @@ func init() {
 		} else if e.Arg(1) == 0 {
 			m = e.exe
 		} else {
-			m = e.modByName[normDLL(e.strArg(1, w))]
+			m = e.loadedModule(e.strArg(1, w))
 		}
 		if m == nil {
 			if out != 0 {
@@ -354,8 +359,7 @@ func init() {
 	regAW(k, "LoadLibrary", func(e *Emu, w bool) uint64 { return e.loadLibrary(e.strArg(0, w)) })
 	regAW(k, "LoadLibraryEx", func(e *Emu, w bool) uint64 {
 		flags := e.Arg32(2)
-		if e.Arg(0) == 0 || e.Arg(1) != 0 || // hFile is reserved, must be NULL
-			flags&loadWithAlteredSearchPath != 0 && flags&loadLibrarySearchMask != 0 {
+		if e.Arg(0) == 0 || e.Arg(1) != 0 { // hFile is reserved, must be NULL
 			return e.fail(errInvalidParameter)
 		}
 		return e.loadLibraryEx(e.strArg(0, w), flags)
@@ -389,14 +393,15 @@ func init() {
 			a, ok = e.GetExport(m, e.CStr(n), 0, false)
 		}
 		if !ok {
+			name := fmt.Sprintf("#%d", n)
+			if n>>16 != 0 {
+				name = e.CStr(n)
+			}
+			e.loadLog("GetProcAddress(%s, %s) failed", m.Name, name)
 			return e.fail(errProcNotFound)
 		}
 		return a
 	})
-	reg(k, "AddDllDirectory", func(e *Emu) uint64 { return 1 })
-	reg(k, "RemoveDllDirectory", retTrue)
-	reg(k, "SetDefaultDllDirectories", retTrue)
-	regAW(k, "SetDllDirectory", func(e *Emu, w bool) uint64 { return 1 })
 	reg(k, "FindResourceA", func(e *Emu) uint64 { return e.fail(1813) })
 	reg(k, "FindResourceW", func(e *Emu) uint64 { return e.findResource(e.Arg(0), e.Arg(1), e.Arg(2), true) })
 	reg(k, "FindResourceExW", func(e *Emu) uint64 { return e.findResource(e.Arg(0), e.Arg(2), e.Arg(1), true) })
@@ -467,11 +472,7 @@ func init() {
 	reg(k, "VerifyVersionInfoW", retTrue)
 	reg(k, "VerSetConditionMask", func(e *Emu) uint64 { return e.Arg(0) })
 	reg(k, "IsProcessorFeaturePresent", func(e *Emu) uint64 {
-		switch e.Arg32(0) {
-		case 2, 3, 6, 7, 8, 9, 10, 12, 13, 17, 20, 23, 36, 37, 38:
-			return 1
-		}
-		return 0
+		return b2u(processorFeature(e.Arg32(0)))
 	})
 	reg(k, "IsWow64Process", func(e *Emu) uint64 { e.Mem.W32(e.Arg(1), 0); return 1 })
 	reg(k, "IsWow64Process2", func(e *Emu) uint64 {
@@ -871,50 +872,6 @@ func init() {
 	reg(k, "GetProcessInformation", func(e *Emu) uint64 { e.Mem.Fill(e.Arg(2), 0, e.Arg(3)); return 1 })
 	reg(k, "GetProcessHandleCount", func(e *Emu) uint64 { e.Mem.W32(e.Arg(1), uint32(e.handles.count())); return 1 })
 	reg(k, "GetProcessIoCounters", func(e *Emu) uint64 { e.Mem.Fill(e.Arg(1), 0, 48); return 1 })
-	reg(k, "K32GetProcessMemoryInfo", func(e *Emu) uint64 { return processMemInfo(e, e.Arg(1), e.Arg32(2)) })
-	reg("psapi.dll", "GetProcessMemoryInfo", func(e *Emu) uint64 { return processMemInfo(e, e.Arg(1), e.Arg32(2)) })
-	regAW(k, "QueryFullProcessImageName", func(e *Emu, w bool) uint64 {
-		n := e.Mem.R32(e.Arg(3))
-		r := e.putStr(w, e.Arg(2), n, e.exeWin)
-		if r > uint64(len([]rune(e.exeWin))) {
-			return e.fail(errInsufficientBuf)
-		}
-		e.Mem.W32(e.Arg(3), uint32(r))
-		return 1
-	})
-	regAW(k, "K32GetModuleFileNameEx", func(e *Emu, w bool) uint64 {
-		m := e.exe
-		if h := e.Arg(1); h != 0 {
-			if m = e.moduleAt(h); m == nil {
-				return 0
-			}
-		}
-		return e.truncStr(w, e.Arg(2), e.Arg32(3), m.WinPath)
-	})
-	reg(k, "K32EnumProcessModules", func(e *Emu) uint64 {
-		buf, cb, need := e.Arg(1), e.Arg32(2), e.Arg(3)
-		var native []*Module
-		for _, m := range e.modules {
-			native = append(native, m)
-		}
-		for i, m := range native {
-			if uint32(8*(i+1)) <= cb {
-				e.Mem.W64(buf+uint64(8*i), m.Base)
-			}
-		}
-		e.Mem.W32(need, uint32(8*len(native)))
-		return 1
-	})
-	reg(k, "K32GetModuleInformation", func(e *Emu) uint64 {
-		m := e.moduleAt(e.Arg(1))
-		if m == nil {
-			return 0
-		}
-		e.Mem.W64(e.Arg(2), m.Base)
-		e.Mem.W32(e.Arg(2)+8, uint32(m.Size))
-		e.Mem.W64(e.Arg(2)+16, m.Entry)
-		return 1
-	})
 }
 
 func processMemInfo(e *Emu, a uint64, cb uint32) uint64 {
@@ -1039,16 +996,23 @@ func (e *Emu) loadLibrary(name string) uint64 { return e.loadLibraryEx(name, 0) 
 // of a module not yet loaded as an image returns the mapping tagged in the
 // low bits (1 data file, 2 image resource) without running its entry point,
 // as does DONT_RESOLVE_DLL_REFERENCES (untagged); a later ordinary load
-// initialises it. LOAD_LIBRARY_SEARCH_SYSTEM32 alone searches only the
-// system directory.
+// initialises it. The search order is in dllsearch.go.
 func (e *Emu) loadLibraryEx(name string, flags uint32) uint64 {
 	if name == "" {
 		return e.fail(errInvalidParameter)
 	}
-	m, err := e.loadDLL(name, flags&loadLibrarySearchMask == loadLibrarySearchSystem32)
+	dirs, code := e.dllDirs(name, flags)
+	if code != 0 {
+		return e.fail(code)
+	}
+	prev := e.dll.cur
+	e.dll.cur = dirs // also for the imports of the DLL
+	m, err := e.loadDLL(name, dirs)
+	e.dll.cur = prev
 	if err != nil {
 		e.warnOnce("ll"+name, "LoadLibrary(%s): %v", name, err)
-		return e.fail(errModNotFound)
+		e.loadLog("LoadLibrary(%s) failed: %v", name, err)
+		return e.fail(dllErrCode(err))
 	}
 	if m.Native && !m.initDone {
 		switch {
@@ -1290,6 +1254,19 @@ var ntStatusWin32 = map[uint32]uint32{
 	0xC0000034:              errFileNotFound,
 	0xC0000035:              errAlreadyExists,
 	0xC000003A:              errPathNotFound,
+	0xC000000F:              errFileNotFound,
+	0xC0000010:              1, // ERROR_INVALID_FUNCTION
+	0xC0000033:              errInvalidName,
+	0xC0000043:              errSharing,
+	0xC0000054:              errLockViolation,
+	0xC0000055:              errLockViolation, // STATUS_LOCK_NOT_GRANTED
+	0xC000007E:              errNotLocked,
+	0xC00000BA:              errAccessDenied, // STATUS_FILE_IS_A_DIRECTORY
+	0xC00000BB:              errNotSupported,
+	0xC0000101:              errDirNotEmpty,
+	0xC0000103:              267,             // ERROR_DIRECTORY
+	0xC0000121:              errAccessDenied, // STATUS_CANNOT_DELETE
+	0xC0000275:              errNotAReparsePoint,
 	statusBufferOverflow:    errMoreData,
 	statusCancelled:         errOperationAborted,
 	statusPipeBroken:        errBrokenPipe,

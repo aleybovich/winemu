@@ -33,6 +33,10 @@ type poolWork interface {
 	returned(e *Emu)
 }
 
+// poolArgs is implemented by work whose callback takes other arguments than
+// (a0, a1).
+type poolArgs interface{ callArgs(e *Emu) []uint64 }
+
 // startPoolThread runs w on a new thread of this process.
 func (e *Emu) startPoolThread(w poolWork) (*Thread, error) {
 	t, err := e.newThread(e.poolEntry(), 0, 0)
@@ -50,6 +54,7 @@ func (e *Emu) startPoolThread(w poolWork) (*Thread, error) {
 // the return address of the guest calls it makes.
 func (e *Emu) poolEntry() uint64 {
 	ret := e.stub("winemu", "__pool_return", func(e *Emu) uint64 {
+		e.callbackReturned()
 		e.Cur.xop.(poolWork).returned(e)
 		e.Cur.CPU.RIP = e.poolEntry()
 		e.skipRet = true
@@ -71,7 +76,18 @@ func (e *Emu) poolEntry() uint64 {
 			sp := (t.StackBase-0x100)&^15 - 8 // as after a call: RSP = 8 mod 16
 			e.Mem.W64(sp, ret)
 			c.R[cpu.RSP] = sp
-			c.R[cpu.RCX], c.R[cpu.RDX] = a0, a1
+			args := []uint64{a0, a1}
+			if pa, ok := w.(poolArgs); ok {
+				args = pa.callArgs(e)
+			}
+			regs := []int{cpu.RCX, cpu.RDX, cpu.R8, cpu.R9}
+			for i, v := range args {
+				if i < len(regs) {
+					c.R[regs[i]] = v
+				} else {
+					e.Mem.W64(sp+8+8*uint64(i), v)
+				}
+			}
 			c.RIP = fn
 			e.skipRet = true
 		}
@@ -122,6 +138,7 @@ func (r *waitReg) run(e *Emu) (poolAction, uint64, uint64, uint64) {
 		defer k.mu.Unlock()
 		return r.obj.signaled(t)
 	}, r.timeout)
+	t.waitHost = hostSignaled(r.obj)
 	return poolBlocked, 0, 0, 0
 }
 

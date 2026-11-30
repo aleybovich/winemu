@@ -6,20 +6,18 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
-	"syscall"
 
 	"winemu/internal/cpu"
 	"winemu/internal/jit"
 	"winemu/internal/win"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `winemu %s - run 64-bit Windows console programs
@@ -80,7 +78,8 @@ func main() {
 	lenient := flag.Bool("lenient", false, "make unimplemented APIs return 0 instead of stopping")
 	verbose := flag.Bool("v", false, "verbose diagnostics")
 	showVersion := flag.Bool("version", false, "print version and exit")
-	cmdline := flag.String("cmdline", "", "raw Windows command line (used for child processes)")
+	imports := flag.Bool("imports", false, "list the imports of the program (and of the DLLs it would load) that have no implementation, without running it")
+	cmdline := flag.String("cmdline", "", "raw Windows command line, instead of one built from the arguments")
 	cwd := flag.String("cwd", "", "initial Windows current directory")
 	flag.Usage = usage
 	flag.Parse()
@@ -98,6 +97,9 @@ func main() {
 			exe += ".exe"
 		}
 	}
+	if *imports {
+		os.Exit(listImports(exe, *prefix))
+	}
 	// GOGC=200 unless the GOGC variable says otherwise: the heap may grow to
 	// 3x the live heap (mostly guest memory); GOGC=100 lowers the peak by a
 	// third and costs start-up time.
@@ -114,19 +116,14 @@ func main() {
 	e := win.New(win.Options{Prefix: *prefix, Trace: *trace, Lenient: *lenient, Verbose: *verbose,
 		CmdLine: *cmdline, Cwd: *cwd, Env: env})
 
-	// restore the terminal if interrupted
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		s := <-sig
-		e.Interrupted()
+	// SIGINT, SIGTERM and SIGHUP are console control events of the guest
+	// processes (internal/win/conctrl.go says when they end the run anyway)
+	e.HandleSignals(func(code int) {
+		e.Interrupted()  // restore the terminal
 		saveJITCache()   // safe while guest threads translate
 		appendJITStats() // counters only (atomics): also for a run that is stopped
-		if s == os.Interrupt {
-			os.Exit(0xC000013A & 0xFF)
-		}
-		os.Exit(1)
-	}()
+		os.Exit(code)
+	})
 
 	// SIGQUIT / SIGINFO / WINEMU_HANGDUMP: dump the guest threads and go on
 	e.EnableHangDump()
@@ -144,9 +141,26 @@ func main() {
 	os.Exit(code)
 }
 
+// listImports prints the imports of exe that would not resolve, one per
+// line. It returns 0 if there are none, 1 if there are, 2 on an error.
+func listImports(exe, prefix string) int {
+	miss, err := win.MissingImports(exe, prefix)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "winemu: %v\n", err)
+		return 2
+	}
+	for _, m := range miss {
+		fmt.Println(m)
+	}
+	if len(miss) != 0 {
+		return 1
+	}
+	return 0
+}
+
 // appendJITStats appends the JIT executor's counters to the file
-// WINEMU_JITSTATS names, at most once per process (a normal exit, or a
-// SIGINT / SIGTERM).
+// WINEMU_JITSTATS names, at most once per process (a normal exit, or a run
+// ended by a signal).
 var appendJITStats = sync.OnceFunc(func() {
 	if p := os.Getenv("WINEMU_JITSTATS"); p != "" {
 		if err := jit.AppendStats(p); err != nil {
@@ -156,9 +170,9 @@ var appendJITStats = sync.OnceFunc(func() {
 })
 
 // saveJITCache writes the persistent translation templates
-// (WINEMU_JITCACHE=1) when the run made new ones: at a normal exit and on
-// SIGINT / SIGTERM (the second caller waits for the first and finds nothing
-// new).
+// (WINEMU_JITCACHE=1) when the run made new ones: at a normal exit and when a
+// signal ends the run (the second caller waits for the first and finds
+// nothing new).
 func saveJITCache() {
 	if err := jit.SaveCache(); err != nil {
 		fmt.Fprintln(os.Stderr, "winemu:", err)

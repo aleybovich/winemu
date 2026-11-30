@@ -5,8 +5,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"unicode/utf16"
-	"unicode/utf8"
 )
 
 // virtual cursor tracking so that cursor-positioning programs work on an
@@ -87,32 +85,21 @@ func (c *Console) moveTo(fo *fileObj, x, y int) {
 
 func coord(v uint32) (int, int) { return int(int16(v)), int(int16(v >> 16)) }
 
+// conIn returns the console input (or redirected standard input) of handle h.
+func (e *Emu) conIn(h uint64) *fileObj {
+	fo := e.fileObj(h)
+	if fo == nil || fo.console != 1 || fo.in == nil {
+		return nil
+	}
+	return fo
+}
+
 func (e *Emu) conOut(h uint64) *fileObj {
 	fo := e.fileObj(h)
 	if fo == nil || fo.console != 2 {
 		return nil
 	}
 	return fo
-}
-
-func vkFor(r rune) (uint16, rune) {
-	switch {
-	case r == '\r' || r == '\n':
-		return 0x0D, '\r'
-	case r == 27:
-		return 0x1B, r
-	case r == 8 || r == 127:
-		return 0x08, 8
-	case r == '\t':
-		return 0x09, r
-	case r == ' ':
-		return 0x20, r
-	case r >= 'a' && r <= 'z':
-		return uint16(r - 32), r
-	case r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		return uint16(r), r
-	}
-	return 0, r
 }
 
 func init() {
@@ -143,143 +130,156 @@ func init() {
 	reg(k, "WriteConsoleA", func(e *Emu) uint64 { return writeConsole(e, false) })
 	reg(k, "WriteConsoleW", func(e *Emu) uint64 { return writeConsole(e, true) })
 	readConsole := func(e *Emu, wide bool) uint64 {
-		fo := e.fileObj(e.Arg(0))
-		if fo == nil || fo.console != 1 {
+		fo := e.conIn(e.Arg(0))
+		if fo == nil {
 			return e.fail(errInvalidHandle)
 		}
-		buf, n := e.Arg(1), e.Arg32(2)
+		buf, n, count := e.Arg(1), int(e.Arg32(2)), e.Arg(3)
 		e.crt.flushStd()
-		c := e.con
-		if len(c.pendingIn) == 0 {
-			line, err := c.readLine()
-			if err != nil && line == "" {
-				if p := e.Arg(3); p != 0 {
-					e.Mem.W32(p, 0)
-				}
-				return 1
-			}
-			if strings.HasSuffix(line, "\n") && !strings.HasSuffix(line, "\r\n") {
-				line = line[:len(line)-1] + "\r\n"
-			}
-			c.vx, c.vy = 0, c.vy+1
-			c.pendingIn = utf16.Encode([]rune(line))
+		units, b, err, parked := e.conRead(fo.in, fo, n, wide)
+		if parked {
+			return 0
 		}
-		var got uint32
+		got := len(b)
 		if wide {
-			k := min(int(n), len(c.pendingIn))
-			e.Mem.WriteUnits(buf, c.pendingIn[:k])
-			c.pendingIn = c.pendingIn[k:]
-			got = uint32(k)
+			got = len(units)
+			e.Mem.WriteUnits(buf, units)
 		} else {
-			s := []byte(string(utf16.Decode(c.pendingIn)))
-			k := min(int(n), len(s))
-			for k > 0 && k < len(s) && !utf8.RuneStart(s[k]) {
-				k--
-			}
-			e.Mem.Write(buf, s[:k])
-			c.pendingIn = utf16.Encode([]rune(string(s[k:])))
-			got = uint32(k)
+			e.Mem.Write(buf, b)
 		}
-		if p := e.Arg(3); p != 0 {
-			e.Mem.W32(p, got)
+		if count != 0 {
+			e.Mem.W32(count, uint32(got))
+		}
+		switch err {
+		case errIOAborted:
+			return e.fail(errOperationAborted)
+		case errCtrlAbort: // succeeds without data; the error says why
+			e.SetLastError(errOperationAborted)
 		}
 		return 1
 	}
 	reg(k, "ReadConsoleA", func(e *Emu) uint64 { return readConsole(e, false) })
 	reg(k, "ReadConsoleW", func(e *Emu) uint64 { return readConsole(e, true) })
-	readInput := func(e *Emu, peek bool) uint64 {
-		fo := e.fileObj(e.Arg(0))
-		if fo == nil || fo.console != 1 {
+	writeRecs := func(e *Emu, buf uint64, recs []inRec, wide bool) {
+		for i, r := range recs {
+			if c := r.char(); !wide && r.kind() == keyEvent && c > 0x7F {
+				// one byte per record; a character of several bytes does not fit
+				r[14], r[15] = '?', 0
+				if c <= 0xFF && e.con.cp != 65001 {
+					r[14] = byte(c)
+				}
+			}
+			e.Mem.Write(buf+uint64(20*i), r[:])
+		}
+	}
+	// flags: CONSOLE_READ_NOREMOVE (1), CONSOLE_READ_NOWAIT (2)
+	readInput := func(e *Emu, flags uint32, wide bool) uint64 {
+		fo := e.conIn(e.Arg(0))
+		if fo == nil {
 			return e.fail(errInvalidHandle)
 		}
-		buf, n := e.Arg(1), e.Arg32(2)
-		if n == 0 {
-			e.Mem.W32(e.Arg(3), 0)
-			return 1
+		buf, n, count := e.Arg(1), int(e.Arg32(2)), e.Arg(3)
+		if flags&^3 != 0 {
+			return e.fail(errInvalidParameter)
 		}
-		c := e.con
-		if peek && !c.kbhit() && c.keyUp == 0 {
-			e.Mem.W32(e.Arg(3), 0)
-			return 1
-		}
+		in := fo.in
 		e.crt.flushStd()
-		m := e.Mem
-		m.Fill(buf, 0, 20)
-		m.W16(buf, 1) // KEY_EVENT
-		if c.keyUp != 0 {
-			vk, ch := vkFor(c.keyUp)
-			m.W32(buf+4, 0)
-			m.W16(buf+8, 1)
-			m.W16(buf+10, vk)
-			m.W16(buf+14, uint16(ch))
-			if !peek {
-				c.keyUp = 0
+		if e.Cur.hread == nil {
+			in.setKeys(e)
+		}
+		var recs []inRec
+		switch {
+		case n == 0:
+		case flags != 0:
+			in.mu.Lock()
+			in.poll(n)
+			recs = slices.Clone(in.events[:min(n, len(in.events))])
+			if flags&1 == 0 {
+				in.events = in.events[len(recs):]
 			}
-			e.Mem.W32(e.Arg(3), 1)
-			return 1
-		}
-		r, ok := c.getch()
-		if !ok {
-			e.Mem.W32(e.Arg(3), 0)
-			return 1
-		}
-		vk, ch := vkFor(r)
-		if r == 27 && c.kbhit() {
-			// escape sequence for arrow keys
-			r2, _ := c.getch()
-			if r2 == '[' || r2 == 'O' {
-				r3, _ := c.getch()
-				switch r3 {
-				case 'A':
-					vk, ch = 0x26, 0
-				case 'B':
-					vk, ch = 0x28, 0
-				case 'C':
-					vk, ch = 0x27, 0
-				case 'D':
-					vk, ch = 0x25, 0
-				case 'H':
-					vk, ch = 0x24, 0
-				case 'F':
-					vk, ch = 0x23, 0
-				}
-			} else {
-				c.pushback = append(c.pushback, r2)
+			in.mu.Unlock()
+		default:
+			r, parked := e.hostRead(in, fo, 0, func() *hostRead { return eventsRead(in, n) })
+			if parked {
+				return 0
 			}
+			if r.err == errIOAborted {
+				return e.fail(errOperationAborted)
+			}
+			recs = r.recs
 		}
-		m.W32(buf+4, 1)
-		m.W16(buf+8, 1)
-		m.W16(buf+10, vk)
-		m.W16(buf+14, uint16(ch))
-		if peek {
-			c.pushback = append([]rune{r}, c.pushback...)
-		} else {
-			c.keyUp = r
+		writeRecs(e, buf, recs, wide)
+		if count != 0 {
+			e.Mem.W32(count, uint32(len(recs)))
 		}
-		e.Mem.W32(e.Arg(3), 1)
 		return 1
 	}
-	reg(k, "ReadConsoleInputW", func(e *Emu) uint64 { return readInput(e, false) })
-	reg(k, "ReadConsoleInputA", func(e *Emu) uint64 { return readInput(e, false) })
-	reg(k, "ReadConsoleInputExW", func(e *Emu) uint64 { return readInput(e, false) })
-	reg(k, "PeekConsoleInputW", func(e *Emu) uint64 { return readInput(e, true) })
-	reg(k, "PeekConsoleInputA", func(e *Emu) uint64 { return readInput(e, true) })
+	for _, w := range []bool{false, true} {
+		sfx := "A"
+		if w {
+			sfx = "W"
+		}
+		reg(k, "ReadConsoleInput"+sfx, func(e *Emu) uint64 { return readInput(e, 0, w) })
+		reg(k, "ReadConsoleInputEx"+sfx, func(e *Emu) uint64 { return readInput(e, e.Arg32(4)&0xFFFF, w) })
+		reg(k, "PeekConsoleInput"+sfx, func(e *Emu) uint64 { return readInput(e, 1, w) })
+		reg(k, "WriteConsoleInput"+sfx, func(e *Emu) uint64 {
+			fo := e.conIn(e.Arg(0))
+			if fo == nil || !fo.tty {
+				return e.fail(errInvalidHandle)
+			}
+			n := e.Arg32(2)
+			recs := make([]inRec, n)
+			for i := range recs {
+				copy(recs[i][:], e.Mem.ReadBytes(e.Arg(1)+uint64(20*i), len(inRec{})))
+				if !w && recs[i].kind() == keyEvent {
+					recs[i][15] = 0
+				}
+			}
+			fo.in.setKeys(e)
+			fo.in.mu.Lock()
+			fo.in.poll(maxConEvents) // what was typed comes first
+			fo.in.mu.Unlock()
+			fo.in.addEvents(recs...)
+			if p := e.Arg(3); p != 0 {
+				e.Mem.W32(p, n)
+			}
+			return 1
+		})
+	}
 	reg(k, "GetNumberOfConsoleInputEvents", func(e *Emu) uint64 {
-		n := uint32(0)
-		if e.con.kbhit() || e.con.keyUp != 0 {
+		fo := e.conIn(e.Arg(0))
+		if fo == nil {
+			return e.fail(errInvalidHandle)
+		}
+		in := fo.in
+		in.setKeys(e)
+		in.mu.Lock()
+		if in.tty {
+			in.poll(maxConEvents)
+		}
+		n := uint32(len(in.events))
+		if n == 0 && !in.tty && len(in.reqs) == 0 && inputReady(in.f) {
 			n = 1
 		}
+		in.mu.Unlock()
 		e.Mem.W32(e.Arg(1), n)
 		return 1
 	})
-	reg(k, "FlushConsoleInputBuffer", func(e *Emu) uint64 { e.con.pendingIn = nil; return 1 })
+	reg(k, "FlushConsoleInputBuffer", func(e *Emu) uint64 {
+		fo := e.conIn(e.Arg(0))
+		if fo == nil {
+			return e.fail(errInvalidHandle)
+		}
+		fo.in.flush()
+		return 1
+	})
 	reg(k, "GetConsoleMode", func(e *Emu) uint64 {
 		fo := e.fileObj(e.Arg(0))
 		if fo == nil || !e.con.isConsole(fo) {
 			return e.fail(errInvalidHandle)
 		}
 		if fo.console == 1 {
-			e.Mem.W32(e.Arg(1), e.con.inMode)
+			e.Mem.W32(e.Arg(1), fo.in.modeBits(^uint32(0)))
 		} else {
 			e.Mem.W32(e.Arg(1), e.con.outMode)
 		}
@@ -291,14 +291,10 @@ func init() {
 			return e.fail(errInvalidHandle)
 		}
 		if fo.console == 1 {
-			e.con.inMode = e.Arg32(1)
-			// line input off -> deliver keystrokes immediately
-			if e.con.inMode&0x2 == 0 && isTerminal(e.Opt.Stdin) {
-				e.con.rawWanted = true
-				e.con.enterRaw()
-			} else if e.con.rawWanted {
-				e.con.rawWanted = false
-				e.con.leaveRaw()
+			m := e.Arg32(1)
+			fo.in.setMode(m)
+			if m&enableEchoInput != 0 && m&enableLineInput == 0 { // the mode is set nevertheless
+				return e.fail(errInvalidParameter)
 			}
 		} else {
 			e.con.outMode = e.Arg32(1)
@@ -519,36 +515,6 @@ func init() {
 		return e.putStr(w, e.Arg(0), e.Arg32(1), e.con.title)
 	})
 	reg(k, "GetConsoleWindow", func(e *Emu) uint64 { return 0x10010 })
-	reg(k, "AllocConsole", func(e *Emu) uint64 { return e.fail(5) })
-	reg(k, "FreeConsole", retTrue)
-	reg(k, "AttachConsole", func(e *Emu) uint64 { return e.fail(5) })
-	reg(k, "GetConsoleProcessList", func(e *Emu) uint64 {
-		if e.Arg32(1) >= 1 {
-			e.Mem.W32(e.Arg(0), e.proc.pid)
-		}
-		return 1
-	})
-	reg(k, "SetConsoleCtrlHandler", func(e *Emu) uint64 {
-		fn, add := e.Arg(0), e.Arg32(1) != 0
-		switch {
-		case fn == 0:
-			// NULL: sets / clears the ignore-CTRL+C attribute; no console
-			// control events are delivered, so there is nothing to record
-		case add:
-			e.con.ctrlHandlers = append(e.con.ctrlHandlers, fn)
-		default:
-			// remove the most recent registration of fn
-			hs := e.con.ctrlHandlers
-			for i := len(hs) - 1; i >= 0; i-- {
-				if hs[i] == fn {
-					e.con.ctrlHandlers = slices.Delete(hs, i, i+1)
-					return 1
-				}
-			}
-			return e.fail(errInvalidParameter)
-		}
-		return 1
-	})
 	reg(k, "GetLargestConsoleWindowSize", func(e *Emu) uint64 {
 		w, h := e.con.size()
 		return uint64(uint32(w) | uint32(h)<<16)

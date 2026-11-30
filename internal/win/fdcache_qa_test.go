@@ -171,7 +171,7 @@ func TestDispositionDeleteNotParked(t *testing.T) {
 	fh, host := openTestFile(t, h, "disp.txt", []byte("data"), accRW)
 	closeH(t, h, fh)
 	path := h.E.fs.toWin(host)
-	fh = openPath(h, path, accRW, dispOpenExist, 0x80) // reuses the parked descriptor
+	fh = openPath(h, path, accRW|accessDelete, dispOpenExist, 0x80) // reuses the parked descriptor
 	info := h.alloc(8)
 	h.write(info, []byte{1})
 	if h.call(dK32, "SetFileInformationByHandle", fh, 4 /*FileDispositionInfo*/, info, 1) != 1 {

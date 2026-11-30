@@ -14,7 +14,7 @@ Apple Silicon by translating it to native arm64 code), loads PE executables and
 DLLs itself, and implements the Windows system DLLs (kernel32, ntdll, the C
 runtime, Winsock, ...) in Go on top of the host system.
 
-The current version is 0.2.0 (unreleased); see [CHANGELOG.md](CHANGELOG.md).
+The current version is 0.3.0 (unreleased); see [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -41,6 +41,8 @@ winemu [options] program.exe [arguments...]
   -lenient       unimplemented APIs return 0 instead of stopping the program
   -trace         log every Windows API call to stderr
   -v             verbose diagnostics (register dump + stack trace on crashes)
+  -imports       list the imports of program.exe (and of the DLLs it would load)
+                 that have no implementation, without running it
   -version       print the version and exit
 ```
 
@@ -53,7 +55,7 @@ winemu [options] program.exe [arguments...]
 |--------------------------|----------------|----------------------------------------|
 | macOS on Apple Silicon   | `jit`          | main platform                          |
 | macOS on Intel           | `block`        | builds                                 |
-| Linux                    | `block`        | builds; 0.2.0 has not been run there   |
+| Linux                    | `block`        | builds; 0.3.0 has not been run there   |
 
 `WINEMU_ENGINE` selects the engine ([docs/engine.md](docs/engine.md)):
 
@@ -106,9 +108,11 @@ are passed through, and any `WINEMU_ENV_NAME=value` on the host side becomes
 
 ### DLLs
 
-A program's own DLLs are searched in the program's directory, then
-`~/.winemu/drive_c/windows/system32`, then the current directory (not in `PATH`
-or directories added with `SetDllDirectory`/`AddDllDirectory`). They are loaded
+A program's own DLLs are searched as on Windows: the program's directory,
+`C:\windows\system32`, `C:\windows`, the current directory and the guest's
+`PATH`; `LOAD_WITH_ALTERED_SEARCH_PATH`, the `LOAD_LIBRARY_SEARCH_*` flags,
+`SetDllDirectory`, `AddDllDirectory` and `SetDefaultDllDirectories` change the
+order the way they do there (`internal/win/dllsearch.go`). They are loaded
 and run for real (DllMain, TLS, exports, forwarders).
 
 The Windows system DLLs, the UCRT (`api-ms-win-crt-*`, `ucrtbase.dll`),
@@ -137,8 +141,8 @@ database) has an opt-in test.
   unhandled-exception reports.
 - **Threads**: `CreateThread`, `_beginthreadex`, critical sections, SRW locks,
   condition variables, events, mutexes, semaphores, waitable timers,
-  `WaitOnAddress`, `InitOnce`, TLS/FLS, fibers, thread pools, registered waits,
-  IOCP. The threads of one process take turns on one host thread; several
+  `WaitOnAddress`, `InitOnce`, TLS/FLS, fibers, thread pools, timer queues, registered
+  waits, APCs and alertable waits, IOCP. The threads of one process take turns on one host thread; several
   processes run in parallel.
 - **Processes**: all Windows processes of a run live in one host process
   ([docs/multiprocess.md](docs/multiprocess.md)): `CreateProcess` with handle
@@ -161,10 +165,23 @@ database) has an opt-in test.
   (`memcpy`, `memset`, `GetLastError`, ...) run as guest code inside the emulated
   DLLs ("guest CRT", [docs/jit.md](docs/jit.md)).
 - **Files**: CreateFile/ReadFile/WriteFile & friends, directories,
-  FindFirstFile, attributes, times, memory-mapped files, temp files.
+  FindFirstFile, attributes, times, memory-mapped files, temp files, share
+  modes and byte-range locks between guest processes, symbolic links and
+  junctions (host symbolic links), directory change notifications, the
+  native (`Nt*`) file calls.
 - **Console**: colors (`SetConsoleTextAttribute` → ANSI), VT sequences pass
-  through, cursor positioning, clear screen, `ReadConsole`/`ReadConsoleInput`,
-  window size from the terminal, legacy code page 437 output converted to UTF-8.
+  through, cursor positioning, clear screen, window size from the terminal,
+  legacy code page 437 output converted to UTF-8. Lines are edited by the
+  terminal; single keys arrive as input records with virtual key and scan codes
+  (arrows, function keys, modifiers), or as VT sequences if the program asks for
+  them. Reading the console, a pipe or a FIFO blocks only the reading thread, and
+  nothing is read ahead.
+- **Ctrl-C and signals**: `SetConsoleCtrlHandler`, `signal`, Go's `os/signal` and
+  process groups. SIGINT is `CTRL_C_EVENT`, SIGTERM and SIGHUP are
+  `CTRL_CLOSE_EVENT` (five seconds to end). A program without handlers ends with
+  `STATUS_CONTROL_C_EXIT` (exit status 58). One that does not react is ended by a
+  further Ctrl-C while its handler has been running for a second, by the third
+  Ctrl-C within two seconds, or by a second SIGTERM.
 - **Security**: accounts, SIDs, tokens and ACLs; the service manager answers as
   on a machine without services.
 - Over 2,200 distinct Windows/CRT function names in total; several hundred of
@@ -200,9 +217,10 @@ database) has an opt-in test.
 - **Page protection is not enforced**: `VirtualProtect` succeeds without changing
   anything, so writes to read-only memory, guard pages and no-access pages do not
   fault.
-- **File locks and change notifications**: `LockFile`/`LockFileEx` always succeed
-  without locking; `ReadDirectoryChangesW` fails.
-- **Ctrl-C** ends winemu; handlers set with `SetConsoleCtrlHandler` are not called.
+- **File locks and share modes** hold between the programs of one run only, not
+  against host programs or another winemu.
+- **Console**: reading the screen buffer (`ReadConsoleOutput`), pseudo consoles
+  (ConPTY) and mouse input.
 - **Services** cannot be installed or run.
 - A call to an API that isn't implemented stops the program and names it (e.g.
   `unimplemented API called: kernel32!Foo`). Try `-lenient`, and please report it.
@@ -212,6 +230,9 @@ Known issues of this version are listed in [CHANGELOG.md](CHANGELOG.md).
 ## Troubleshooting
 
 - `-trace` shows every API call with arguments, return values and call sites.
+- `winemu -imports program.exe` lists missing functions and DLLs up front;
+  `WINEMU_LOADLOG=1` (or `=<file>`) logs `LoadLibrary` and `GetProcAddress`
+  calls that fail while a program runs.
 - `-v` prints registers and a stack trace on crashes, and the program's
   `OutputDebugString` messages.
 - A program misbehaves: try `WINEMU_ENGINE=block`. If that helps, the JIT is at
@@ -234,6 +255,7 @@ Environment variables:
 | `WINEMU_GUESTCRT` | on | `0`: the guest CRT functions run as emulator functions (as under `-trace`) |
 | `WINEMU_HANGDUMP` | off | seconds without progress after which a hang dump is written |
 | `WINEMU_HANGDUMP_FILE` | stderr | file that hang dumps are appended to |
+| `WINEMU_LOADLOG` | off | `1` (stderr) or a file: log failed `LoadLibrary`/`GetProcAddress` calls |
 | `WINEMU_NO_TITLE` | | any value: do not set the terminal title |
 | `GOGC` | `200` | memory/speed trade-off of the Go runtime; `100` uses less memory |
 
@@ -259,6 +281,8 @@ internal/win       the Windows personality:
   emu.go           threads, scheduler, API dispatch, guest callbacks
   kernel.go        kernel objects shared by the processes of a run
   seh.go           structured exception handling and unwinding
+  conctrl.go       console control events, host signals
+  hostinput.go     terminal and pipe input; conkeys.go: key decoding
   kernel32*.go     kernel32/ntdll: memory, files, console, sync, time, ...
   winsock*.go      Winsock on host sockets
   crt*.go          ucrtbase/msvcrt; printf.go & scanf.go formatters
@@ -289,5 +313,11 @@ go test ./...      # unit tests as well
 make cpudiff       # compares the interpreter with the host CPU (x86-64 Linux only)
 ```
 
-The PostgreSQL tests need a Windows PostgreSQL bundle and are skipped without it
-(`tests/pg_e2e_test.go`, `tests/rtlib_test.go`).
+The PostgreSQL tests (`tests/pg_e2e_test.go`, `tests/rtlib_test.go`) need an
+embedded-postgres bundle for Windows (an `embedded-postgres-binaries-windows-amd64`
+`.txz` archive) and are skipped unless `WINEMU_PG_BUNDLE` is its path:
+
+```sh
+WINEMU_INTEGRATION=1 WINEMU_PG_BUNDLE=/path/to/bundle.txz go test ./tests/ -run TestPostgresE2E
+WINEMU_PG_BUNDLE=/path/to/bundle.txz go test ./tests/ -run TestNativeMSVCDLLs
+```

@@ -229,6 +229,10 @@ func (e *Emu) releaseSocks(mark int) {
 // with the call's socket locks released, so other threads and processes can
 // use those sockets meanwhile; the locks are re-taken afterwards.
 func (e *Emu) unlockedCall(f func()) {
+	if e.net == nil {
+		f()
+		return
+	}
 	n := e.netSt()
 	held := n.held
 	n.held = nil

@@ -21,6 +21,7 @@ type childSpec struct {
 	env     []string
 	inherit bool     // bInheritHandles: copy inheritable handles with identical values
 	handles []uint64 // with inherit: only these (PROC_THREAD_ATTRIBUTE_HANDLE_LIST); nil: all
+	flags   uint32   // process creation flags
 	std     [3]any   // objects for the child's std handles (nil: the parent's)
 }
 
@@ -38,6 +39,7 @@ func (e *Emu) newChildProcess(sp childSpec) (*Emu, error) {
 	opt := e.Opt
 	opt.CmdLine, opt.Cwd, opt.Env = sp.cmdline, sp.cwd, sp.env
 	c := newEmu(opt, e.k, 0, e.proc.pid)
+	c.proc.joinConsole(sp.flags)
 	if sp.inherit {
 		// before anything else is allocated, so the values stay free
 		for v, o := range e.handles.snapshotInheritable() {
@@ -122,7 +124,10 @@ func (e *Emu) createProcess(app, cmdline string, flags uint32, envp uint64, cwd 
 	} else {
 		cwd = e.fs.full(cwd)
 	}
-	sp := childSpec{host: host, cmdline: cmdline, cwd: cwd, env: env, inherit: inherit}
+	sp := childSpec{host: host, cmdline: cmdline, cwd: cwd, env: env, inherit: inherit, flags: flags}
+	if flags&0x18 == 0x18 { // DETACHED_PROCESS with CREATE_NEW_CONSOLE
+		return e.fail(errInvalidParameter)
+	}
 	if si != 0 && flags&0x80000 != 0 && e.Mem.R32(si) >= 112 { // EXTENDED_STARTUPINFO_PRESENT
 		if hs, ok := e.attrHandles(e.Mem.R64(si + 104)); ok && inherit {
 			if !e.checkHandleList(hs) {
@@ -171,6 +176,7 @@ func (e *Emu) createProcess(app, cmdline string, flags uint32, envp uint64, cwd 
 		e.Mem.W32(pi+16, c.proc.pid)
 		e.Mem.W32(pi+20, tid)
 	}
+	c.proc.markPrepared()
 	if !suspended {
 		c.startProcess() // else by ResumeThread (xproc.go)
 	}

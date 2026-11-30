@@ -1,10 +1,6 @@
 package win
 
-import (
-	"time"
-
-	"winemu/internal/cpu"
-)
+import "time"
 
 const (
 	waitObject0   = 0
@@ -109,8 +105,22 @@ func (e *Emu) waitableOf(h uint64) waitable {
 	if h == pseudoProcess {
 		return &processObj{self: true}
 	}
-	w, _ := e.handles.get(h).(waitable)
+	o := e.handles.get(h)
+	if fo, ok := o.(*fileObj); ok && fo.console == 1 && fo.tty && fo.in != nil {
+		fo.in.setKeys(e) // any key signals it, not only Enter
+		return conWait{fo.in}
+	}
+	w, _ := o.(waitable)
 	return w
+}
+
+// hostSignaled reports whether the host signals w, not a guest.
+func hostSignaled(w waitable) bool {
+	switch w.(type) {
+	case *changeNotif, conWait:
+		return true
+	}
+	return false
 }
 
 // waitMany implements WaitFor{Single,Multiple}Objects.
@@ -127,7 +137,9 @@ func (e *Emu) waitMany(hs []uint64, all bool, timeout uint32) uint64 {
 	t := e.Cur
 	k := e.k
 	var hint time.Time
+	host := false // set by the host, not by a guest
 	for _, w := range ws {
+		host = host || hostSignaled(w)
 		if tm, ok := w.(*timerObj); ok {
 			k.mu.Lock()
 			due := tm.due
@@ -192,6 +204,7 @@ func (e *Emu) waitMany(hs []uint64, all bool, timeout uint32) uint64 {
 		return check() >= 0
 	}, timeout)
 	t.waitHint = hint
+	t.waitHost = host
 	return 0
 }
 
@@ -489,13 +502,15 @@ func init() {
 	reg(k, "Sleep", kuserAfter(func(e *Emu) uint64 { return e.sleep(e.Arg32(0)) }))
 	reg(k, "SleepEx", kuserAfter(func(e *Emu) uint64 { return e.alertWait(e.Arg32(1) != 0, func() uint64 { return e.sleep(e.Arg32(0)) }) }))
 	reg(dNt, "NtDelayExecution", kuserAfter(func(e *Emu) uint64 {
-		iv := int64(e.Mem.R64(e.Arg(1)))
-		ms := uint32(0)
-		if iv < 0 {
-			ms = uint32(-iv / 10000)
-		}
-		e.sleep(ms)
-		return 0
+		return e.alertWait(e.Arg32(0)&0xFF != 0, func() uint64 {
+			iv := int64(e.Mem.R64(e.Arg(1)))
+			ms := uint32(0)
+			if iv < 0 {
+				ms = uint32(-iv / 10000)
+			}
+			e.sleep(ms)
+			return 0
+		})
 	}))
 	reg(dNt, "NtYieldExecution", func(e *Emu) uint64 { e.yield(); return 0 })
 	reg(k, "SetThreadPriority", retTrue)
@@ -547,15 +562,6 @@ func init() {
 		x.toCPU(t.CPU)
 		return 1
 	})
-	reg(k, "QueueUserAPC", func(e *Emu) uint64 {
-		t := e.threadOf(e.Arg(1))
-		if t == nil {
-			return 0
-		}
-		// run the APC in a fresh thread (approximation)
-		e.newThread(e.Arg(0), e.Arg(2), 0)
-		return 1
-	})
 	reg(k, "GetThreadIOPendingFlag", func(e *Emu) uint64 { e.Mem.W32(e.Arg(1), 0); return 1 })
 
 	// waits
@@ -582,6 +588,14 @@ func init() {
 	reg(k, "WaitForMultipleObjects", waitMult)
 	reg(k, "WaitForMultipleObjectsEx", func(e *Emu) uint64 { return e.alertWait(e.Arg32(4) != 0, func() uint64 { return waitMult(e) }) })
 	reg("user32.dll", "MsgWaitForMultipleObjects", msgWaitMult)
+	reg("user32.dll", "MsgWaitForMultipleObjectsEx", func(e *Emu) uint64 {
+		n, flags := e.Arg32(0), e.Arg32(4) // MWMO_WAITALL 1, MWMO_ALERTABLE 2, MWMO_INPUTAVAILABLE 4
+		hs := make([]uint64, n)
+		for i := range hs {
+			hs[i] = e.Mem.R64(e.Arg(1) + 8*uint64(i))
+		}
+		return e.alertWait(flags&2 != 0, func() uint64 { return e.waitMany(hs, flags&1 != 0, e.Arg32(2)) })
+	})
 	reg(k, "SignalObjectAndWait", func(e *Emu) uint64 {
 		if !e.inWait() {
 			e.signal(e.Arg(0))
@@ -598,7 +612,7 @@ func init() {
 				to = 0
 			}
 		}
-		return e.waitMany([]uint64{e.Arg(0)}, false, to)
+		return e.alertWait(e.Arg32(1)&0xFF != 0, func() uint64 { return e.waitMany([]uint64{e.Arg(0)}, false, to) })
 	})
 
 	// events
@@ -1099,71 +1113,6 @@ func init() {
 	reg(k+","+dNt, "QueryDepthSList", func(e *Emu) uint64 { return uint64(e.Mem.R16(e.Arg(0))) })
 	reg(dNt, "RtlQueryDepthSList", func(e *Emu) uint64 { return uint64(e.Mem.R16(e.Arg(0))) })
 	reg(dNt, "RtlFirstEntrySList", func(e *Emu) uint64 { return e.Mem.R64(e.Arg(0) + 8) })
-
-	// thread pool (approximated with dedicated threads)
-	reg(k, "QueueUserWorkItem", func(e *Emu) uint64 {
-		_, err := e.newThread(e.Arg(0), e.Arg(1), 0)
-		return b2u(err == nil)
-	})
-	reg(k, "CreateThreadpoolWork", func(e *Emu) uint64 {
-		w := e.heapAlloc(32, true)
-		e.Mem.W64(w, e.Arg(0))
-		e.Mem.W64(w+8, e.Arg(1))
-		return w
-	})
-	reg(k, "SubmitThreadpoolWork", func(e *Emu) uint64 {
-		w := e.Arg(0)
-		fn, ctx := e.Mem.R64(w), e.Mem.R64(w+8)
-		tramp := e.stub("winemu", "__tp_work", func(e *Emu) uint64 {
-			p := e.Cur.CPU.R[cpu.RCX]
-			f, c, wk := e.Mem.R64(p), e.Mem.R64(p+8), e.Mem.R64(p+16)
-			e.heap.freeBlock(p)
-			e.CallGuest(f, 0, c, wk)
-			if wk != 0 {
-				e.Mem.W32(wk+16, e.Mem.R32(wk+16)-1)
-			}
-			return 0
-		})
-		blk := e.heapAlloc(24, false)
-		e.Mem.W64(blk, fn)
-		e.Mem.W64(blk+8, ctx)
-		e.Mem.W64(blk+16, w)
-		e.Mem.W32(w+16, e.Mem.R32(w+16)+1)
-		e.newThread(tramp, blk, 0)
-		return 0
-	})
-	reg(k, "TrySubmitThreadpoolCallback", func(e *Emu) uint64 {
-		fn, ctx := e.Arg(0), e.Arg(1)
-		tramp := e.stub("winemu", "__tp_simple", func(e *Emu) uint64 {
-			p := e.Cur.CPU.R[cpu.RCX]
-			f, c := e.Mem.R64(p), e.Mem.R64(p+8)
-			e.heap.freeBlock(p)
-			e.CallGuest(f, 0, c)
-			return 0
-		})
-		blk := e.heapAlloc(16, false)
-		e.Mem.W64(blk, fn)
-		e.Mem.W64(blk+8, ctx)
-		_, err := e.newThread(tramp, blk, 0)
-		return b2u(err == nil)
-	})
-	reg(k, "WaitForThreadpoolWorkCallbacks", func(e *Emu) uint64 {
-		w := e.Arg(0)
-		if e.Mem.R32(w+16) != 0 {
-			e.block(func() bool { return e.Mem.R32(w+16) == 0 }, infinite)
-			return 0
-		}
-		e.endWaitIf()
-		return 0
-	})
-	reg(k, "CloseThreadpoolWork", retZero)
-	reg(k, "CreateThreadpool", func(e *Emu) uint64 { return e.heapAlloc(16, true) })
-	reg(k, "CloseThreadpool", retZero)
-	reg(k, "SetThreadpoolThreadMaximum", retZero)
-	reg(k, "SetThreadpoolThreadMinimum", retTrue)
-	reg(k, "CreateThreadpoolCleanupGroup", func(e *Emu) uint64 { return e.heapAlloc(16, true) })
-	reg(k, "CloseThreadpoolCleanupGroupMembers", retZero)
-	reg(k, "CloseThreadpoolCleanupGroup", retZero)
 }
 
 func (e *Emu) addrWaiters() map[*Thread]uint64 { return e.addrWait }

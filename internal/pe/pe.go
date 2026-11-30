@@ -17,10 +17,12 @@ const (
 	DirLoadConfig  = 10
 	DirIAT         = 12
 	DirDelayImport = 13
+	DirCLR         = 14
 
 	MachineAMD64 = 0x8664
 	MachineI386  = 0x14c
 	MachineARM64 = 0xAA64
+	MachineARMNT = 0x1C4
 
 	CharDLL = 0x2000
 
@@ -75,17 +77,15 @@ func Parse(data []byte) (*File, error) {
 	nsec := int(le.Uint16(fh[2:]))
 	optSize := int(le.Uint16(fh[16:]))
 	f.Characteristics = le.Uint16(fh[18:])
-	switch f.Machine {
-	case MachineAMD64:
-	case MachineI386:
-		return nil, errors.New("32-bit (x86) executables are not supported; only 64-bit x64 programs")
-	case MachineARM64:
-		return nil, errors.New("ARM64 Windows executables are not supported; only x64 programs")
-	default:
-		return nil, fmt.Errorf("unsupported machine type %#x", f.Machine)
-	}
 	oh := data[off+24:]
-	if len(oh) < optSize || le.Uint16(oh) != 0x20B {
+	if len(oh) < optSize {
+		return nil, errTruncated
+	}
+	oh = oh[:optSize]
+	if f.Machine != MachineAMD64 {
+		return nil, machineError(f.Machine, oh)
+	}
+	if optSize < 112 || le.Uint16(oh) != 0x20B {
 		return nil, errors.New("not a PE32+ image")
 	}
 	f.Entry = le.Uint32(oh[16:])
@@ -97,9 +97,7 @@ func Parse(data []byte) (*File, error) {
 	f.StackReserve = le.Uint64(oh[72:])
 	f.StackCommit = le.Uint64(oh[80:])
 	ndirs := int(le.Uint32(oh[108:]))
-	if ndirs > 16 {
-		ndirs = 16
-	}
+	ndirs = max(0, min(ndirs, 16, (optSize-112)/8))
 	for i := 0; i < ndirs; i++ {
 		f.Dirs[i] = DataDir{le.Uint32(oh[112+8*i:]), le.Uint32(oh[116+8*i:])}
 	}
@@ -123,7 +121,52 @@ func Parse(data []byte) (*File, error) {
 			Chars:          le.Uint32(s[36:]),
 		})
 	}
+	if isARM64EC(f, data) {
+		return nil, errors.New("ARM64EC Windows executables are not supported; only x64 programs")
+	}
 	return f, nil
+}
+
+// machineError says why an image that is not x64 cannot run. oh is its
+// optional header. IL-only .NET assemblies built for "any CPU" carry the
+// x86 machine type, so managed code is looked for first.
+func machineError(machine uint16, oh []byte) error {
+	dirs := 0
+	if len(oh) >= 2 {
+		switch le.Uint16(oh) {
+		case 0x10B:
+			dirs = 96
+		case 0x20B:
+			dirs = 112
+		}
+	}
+	if at := dirs + 8*DirCLR; dirs != 0 && len(oh) >= at+8 && le.Uint32(oh[dirs-4:]) > DirCLR && le.Uint32(oh[at:]) != 0 {
+		return ErrManaged
+	}
+	switch machine {
+	case MachineI386:
+		return errors.New("32-bit (x86) executables are not supported; only 64-bit x64 programs")
+	case MachineARM64:
+		return errors.New("ARM64 Windows executables are not supported; only x64 programs")
+	case MachineARMNT:
+		return errors.New("32-bit ARM Windows executables are not supported; only x64 programs")
+	}
+	return fmt.Errorf("unsupported machine type %#x", machine)
+}
+
+// ErrManaged is the error for .NET assemblies.
+var ErrManaged = errors.New(".NET (managed) executables are not supported; only native x64 programs")
+
+// isARM64EC reports an ARM64EC image: it has the x64 machine type, and a
+// CHPEMetadataPointer in its load configuration.
+func isARM64EC(f *File, data []byte) bool {
+	const chpe = 0xC8
+	d := f.Dirs[DirLoadConfig]
+	if d.VA == 0 {
+		return false
+	}
+	b := image{f, data}.at(d.VA)
+	return len(b) >= chpe+8 && le.Uint32(b) >= chpe+8 && le.Uint64(b[chpe:]) != 0
 }
 
 func (f *File) IsDLL() bool { return f.Characteristics&CharDLL != 0 }

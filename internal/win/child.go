@@ -1,40 +1,10 @@
 package win
 
 import (
-	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
-
-// ---------------------------------------------------------------------------
-// pipes with non-blocking guest semantics
-
-// pipeIO performs a read or write on an OS pipe without blocking the whole
-// emulator: it uses short deadlines and asks the scheduler to retry.
-func (e *Emu) pipeIO(fo *fileObj, p []byte, write bool) (n int, err error, again bool) {
-	dl := time.Now().Add(2 * time.Millisecond)
-	if write {
-		fo.f.SetWriteDeadline(dl)
-		n, err = fo.f.Write(p)
-	} else {
-		fo.f.SetReadDeadline(dl)
-		n, err = fo.f.Read(p)
-	}
-	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
-		if n > 0 {
-			return n, nil, false
-		}
-		return 0, nil, true
-	}
-	return n, err, false
-}
-
-func isOSPipe(fo *fileObj) bool {
-	return fo != nil && fo.kind == filePipe && fo.f != nil && fo.console == 0
-}
 
 // ---------------------------------------------------------------------------
 // locating executables
@@ -213,5 +183,3 @@ func init() {
 		return 0
 	})
 }
-
-var _ = io.EOF

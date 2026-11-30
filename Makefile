@@ -13,6 +13,8 @@ all: build
 build:
 	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o winemu ./cmd/winemu
 
+# The PostgreSQL tests are skipped unless WINEMU_PG_BUNDLE is the path of a
+# bundle (README.md, "Tests").
 test:
 	$(GO) vet ./...
 	$(GO) test ./tests/ -count=1
@@ -54,7 +56,15 @@ gotestbins:
 		GOOS=windows GOARCH=amd64 $(GO) build -o testdata/bin/$$(basename $$d).exe ./$$d || exit 1; \
 	done
 
-ctestbins: $(C_TESTBINS)
+ctestbins: $(C_TESTBINS) msvcrttestbin
+
+# A program linked against msvcrt.dll instead of the UCRT, with its own start-up code
+.PHONY: msvcrttestbin
+msvcrttestbin:
+	@mkdir -p testdata/bin
+	python3 -m ziglang dlltool -d testdata/src/msvcrt/msvcrt.def -l /tmp/libmsvcrt.a -m i386:x86-64
+	$(ZIGCC) -O1 -nostdlib -fno-stack-protector -Wl,-e,mainCRTStartup testdata/src/msvcrt/hello_msvcrt.c -L/tmp -lmsvcrt -o testdata/bin/hello_msvcrt.exe
+	@rm -f testdata/bin/hello_msvcrt.pdb
 
 testdata/bin/%.exe: testdata/src/c/%.c
 	@mkdir -p testdata/bin

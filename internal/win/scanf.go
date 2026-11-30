@@ -54,6 +54,7 @@ func (fi *fileIn) get() (rune, bool) {
 		r, ok := fi.e.crt.getwc(fi.f)
 		return r, ok
 	}
+	fi.e.crt.markStream(fi.f)
 	c := fi.e.crt.getc(fi.f)
 	if c < 0 {
 		return 0, false
