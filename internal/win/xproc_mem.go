@@ -33,11 +33,7 @@ func init() {
 		var err uint32
 		a, n, typ := e.Arg(1), e.Arg(2), e.Arg32(3)
 		e.withProcess(p, func(c *Emu) {
-			if err = vmFree(c.Mem, a, n, typ); err == 0 {
-				for _, t := range c.threads {
-					t.CPU.InvalidateCode()
-				}
-			}
+			err = vmFree(c.Mem, a, n, typ)
 		})
 		if err != 0 {
 			return e.fail(err)

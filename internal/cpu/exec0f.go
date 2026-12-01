@@ -392,7 +392,7 @@ func (c *CPU) group15() {
 	case 1:
 		c.fxrstor(c.ea)
 	case 2:
-		c.MXCSR = c.mc.R32(c.Mem, c.ea)
+		c.loadMXCSR(c.mc.R32(c.Mem, c.ea))
 	case 3:
 		c.mc.W32(c.Mem, c.ea, c.MXCSR)
 	case 4: // XSAVE: save legacy region only
@@ -405,16 +405,18 @@ func (c *CPU) group15() {
 	}
 }
 
+// fxsave stores the 512-byte FXSAVE image at a, or nothing when a part of
+// it is not writable (the architecture allows a partial image; a handler
+// that commits the page and restarts the instruction sees no difference).
 func (c *CPU) fxsave(a uint64) {
 	m := c.Mem
-	m.W16(a, c.FPU.CW)
-	m.W16(a+2, c.FPU.status())
-	m.W8(a+4, c.FPU.abridgedTag())
+	m.ProbeWrite(a, 512)
+	b := c.FPU.Image()
+	m.Write(a, b[:5])
 	m.W32(a+0x18, c.MXCSR)
-	m.W32(a+0x1C, 0xFFFF)
+	m.W32(a+0x1C, mxMask)
 	for i := 0; i < 8; i++ {
-		b := f64to80(c.FPU.st(i))
-		m.Write(a+0x20+uint64(16*i), b[:])
+		m.Write(a+0x20+uint64(16*i), b[0x20+16*i:0x2A+16*i])
 	}
 	for i := 0; i < 16; i++ {
 		m.Write(a+0xA0+uint64(16*i), c.X[i][:])
@@ -423,20 +425,39 @@ func (c *CPU) fxsave(a uint64) {
 
 func (c *CPU) fxrstor(a uint64) {
 	m := c.Mem
-	c.FPU.CW = m.R16(a)
-	sw := m.R16(a + 2)
-	c.FPU.Top = int((sw >> 11) & 7)
-	c.FPU.SW = sw &^ (7 << 11)
-	tag := m.R8(a + 4)
-	c.MXCSR = m.R32(a + 0x18)
-	for i := 0; i < 8; i++ {
-		var b [10]byte
-		m.Read(a+0x20+uint64(16*i), b[:])
-		phys := (c.FPU.Top + i) & 7
-		c.FPU.Regs[phys] = f80to64(b)
-		c.FPU.Valid[phys] = tag&(1<<phys) != 0
-	}
+	var b [FPUImageSize]byte
+	m.Read(a, b[:])
+	c.loadMXCSR(le.Uint32(b[0x18:]))
+	c.FPU.SetImage(&b)
 	for i := 0; i < 16; i++ {
 		m.Read(a+0xA0+uint64(16*i), c.X[i][:])
+	}
+}
+
+// FPUImageSize is the size of the x87 part of an FXSAVE image.
+const FPUImageSize = 0xA0
+
+// Image is the x87/MMX state as FXSAVE stores it (MXCSR left out).
+func (f *FPU) Image() (b [FPUImageSize]byte) {
+	le.PutUint16(b[0:], f.CW)
+	le.PutUint16(b[2:], f.status())
+	b[4] = f.abridgedTag()
+	for i := range 8 {
+		r := f.reg80((f.Top + i) & 7)
+		copy(b[0x20+16*i:], r[:])
+	}
+	return
+}
+
+// SetImage is the inverse of Image.
+func (f *FPU) SetImage(b *[FPUImageSize]byte) {
+	f.CW = le.Uint16(b[0:])
+	sw := le.Uint16(b[2:])
+	f.Top = int((sw >> 11) & 7)
+	f.SW = sw &^ (7 << 11)
+	for i := range 8 {
+		phys := (f.Top + i) & 7
+		f.setReg80(phys, [10]byte(b[0x20+16*i:]))
+		f.Valid[phys] = b[4]&(1<<phys) != 0
 	}
 }

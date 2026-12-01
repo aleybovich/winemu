@@ -18,6 +18,7 @@ package jit
 // and replaced.
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"unsafe"
 
 	"winemu/internal/cpu"
+	"winemu/internal/jit/a64"
 	"winemu/internal/mem"
 )
 
@@ -57,6 +59,11 @@ type Executor struct {
 	lay       cpu.CPULayout
 	broken    Broken
 	count     bool // translate with fast-path access counters (SetCountMem)
+
+	// paged and lookup hold the addresses of the paged-table probes and of
+	// the complete lookups (emitPagedHelper, emitLookupHelper) in an arena
+	// of the executor's own: what cpu.JITExit.Paged and Lookup are set to
+	paged, lookup [2][cpu.JITPagedClasses]uint64
 
 	gen     atomic.Uint64 // generation of the settings: bumped (under mu) by SetBroken and SetCountMem
 	decline *translation  // the handle of a declined block (entry 0; valid in every space and generation)
@@ -234,13 +241,19 @@ func NewExecutor(arenaSize int) (*Executor, error) {
 	// scaled 12-bit offsets and entries by index << log2(entry size)
 	for _, o := range []uintptr{lay.LoadTable + lay.CacheTag, lay.LoadTable + lay.CacheChunk,
 		lay.StoreTable + lay.CacheTag, lay.StoreTable + lay.CacheChunk, lay.SharedTable + lay.CacheTag, lay.SharedTable + lay.CacheChunk,
-		lay.ExitLoads, lay.ExitStores, lay.ExitShared, lay.ExitIndTable} {
+		lay.PagedTable + lay.CacheTag, lay.PagedTable + lay.CacheChunk, lay.PagedChunk,
+		lay.ExitLoads, lay.ExitStores, lay.ExitShared, lay.ExitIndTable,
+		lay.ExitPaged, lay.ExitPaged + 8*(2*cpu.JITPagedClasses-1),
+		lay.ExitLookup, lay.ExitLookup + 8*(2*cpu.JITPagedClasses-1)} {
 		if o%8 != 0 || o/8 >= 4096 {
 			return nil, fmt.Errorf("jit: CPU offset %d not reachable by a scaled 64-bit load", o)
 		}
 	}
 	if es := lay.CacheEntrySize; es == 0 || es&(es-1) != 0 || es > 1<<4 {
 		return nil, fmt.Errorf("jit: cache entry size %d", es)
+	}
+	if lay.PagedLoad%2 != 0 || lay.PagedStore%2 != 0 || lay.PagedLoad > 4096 || lay.PagedStore > 4096 {
+		return nil, fmt.Errorf("jit: page word offsets %d, %d", lay.PagedLoad, lay.PagedStore)
 	}
 	if arenaSize <= 0 || arenaSize > MaxArenaSize {
 		return nil, fmt.Errorf("jit: arena size %d out of range (0, %d]", arenaSize, MaxArenaSize)
@@ -249,10 +262,66 @@ func NewExecutor(arenaSize int) (*Executor, error) {
 		return nil, ErrUnavailable
 	}
 	x := &Executor{arenaSize: arenaSize, layout: l, lay: lay, newArena: NewArena}
+	if err := x.makePaged(); err != nil {
+		return nil, err
+	}
 	x.decline = new(translation)
 	x.gone = &translation{entry: ^uintptr(0)}
 	x.SetReuse(reuseEnv())
 	return x, nil
+}
+
+// makePaged assembles the executor's lookup helpers, one per table and
+// access width class, into a small arena that lives as long as the
+// executor: the paged-table probes and the complete lookups. The code holds
+// no address (it reaches the tables through StateReg), so every space and
+// every installed template calls the same copy through cpu.JITExit.Paged
+// and Lookup.
+func (x *Executor) makePaged() error {
+	var a a64.Asm
+	var pg [2][cpu.JITPagedClasses]a64.Label
+	var offs [2][2][cpu.JITPagedClasses]int // paged, lookup
+	for k := range pg {
+		for c := range pg[k] {
+			pg[k][c] = a.NewLabel()
+			a.Bind(pg[k][c])
+			offs[0][k][c] = a.Offset()
+			emitPagedHelper(&a, &x.lay, k, 1<<c)
+		}
+	}
+	for k := range pg {
+		for c := range pg[k] {
+			offs[1][k][c] = a.Offset()
+			emitLookupHelper(&a, &x.lay, k, 1<<c, pg[k][c])
+		}
+	}
+	w, err := a.Finish()
+	if err != nil {
+		return fmt.Errorf("jit: lookup helpers: %w", err)
+	}
+	ar, err := NewArena(4 * len(w))
+	if err != nil {
+		return err
+	}
+	base, err := ar.Alloc(4 * len(w))
+	if err != nil {
+		return err
+	}
+	err = ar.Write(base, 4*len(w), func(b []byte) {
+		for i, v := range w {
+			binary.LittleEndian.PutUint32(b[4*i:], v)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	for k := range pg {
+		for c := range pg[k] {
+			x.paged[k][c] = uint64(base) + uint64(offs[0][k][c])
+			x.lookup[k][c] = uint64(base) + uint64(offs[1][k][c])
+		}
+	}
+	return nil
 }
 
 // SetBroken makes the executor translate with a deliberate bug (tests of the
@@ -351,6 +420,9 @@ func (x *Executor) ExecBlock(c *cpu.CPU, b *cpu.Block, budget int) cpu.BlockExit
 		sp.flush()
 		sp.configure()
 	}
+	if c.FPExact() || sp.noFP {
+		sp.setFP(c.FPExact())
+	}
 	t := sp.handle(b)
 	chain := c.Engine == cpu.EngineJIT
 	if p := sp.pending; p != nil {
@@ -372,10 +444,16 @@ func (x *Executor) ExecBlock(c *cpu.CPU, b *cpu.Block, budget int) cpu.BlockExit
 	c.JIT.Budget = int64(n)
 	c.JIT.Reason = ExitReasonNone
 	c.JIT.IndTable = uint64(uintptr(unsafe.Pointer(sp.ind)))
+	if c.JIT.Paged[0][0] != x.paged[0][0] { // once per CPU and executor
+		c.JIT.Paged, c.JIT.Lookup = x.paged, x.lookup
+	}
 	loads, stores, shared := c.JIT.Loads, c.JIT.Stores, c.JIT.Shared
 	sp.inNative = true
-	Call(t.entry, uintptr(unsafe.Pointer(c)))
+	_, fpsr := CallFP(t.entry, uintptr(unsafe.Pointer(c)))
 	sp.inNative = false
+	if fpsr&fpsrFlags != 0 { // the status flags of the native floating-point code (sse2.go)
+		c.MXCSR |= mxcsrOf(fpsr)
+	}
 	if d := c.JIT.Loads - loads; d != 0 {
 		x.fastLoads.Add(d)
 	}

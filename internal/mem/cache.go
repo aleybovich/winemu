@@ -13,7 +13,8 @@ import "sync/atomic"
 // An entry is valid only for the chunk-table generation it was filled under:
 // every change that removes a chunk from l1 or w1 (unmap, decommit, code
 // watch, DisableFastWrite) gives the Memory a new generation, which discards
-// all entries. Generations are unique across all Memory values, so an entry
+// all entries; a chunk that only becomes paged (a decommit inside it) is
+// evicted alone (Memory.evict). Generations are unique across all Memory values, so an entry
 // never matches another address space. Shared-section chunks are never in
 // l1/w1, so never in r or w; adding or removing a shared view also gives a
 // new generation (MapSection, unmapShared), which discards s.
@@ -34,11 +35,79 @@ import "sync/atomic"
 // below after a shared access, only while SetSharedFill(true) is in effect
 // (engine jit) and never while the write journal is on (the checker requires
 // every shared access to go through Go); it is discarded with the others.
+//
+// A fourth table, p, holds paged chunks (commit.go: chunks with an
+// uncommitted page, which are in neither l1 nor w1, so never in r or w), for
+// loads and stores alike: an entry points at the chunk's pchunk, whose live
+// page words decide at every access whether it may be done here; anything
+// else goes to the Memory slow path, which faults exactly. It is probed
+// after r or w missed (the *Slow functions below; native code out of line,
+// docs/jit.md "Paged chunks") and filled by the slow paths.
 type Cache struct {
 	gen    uint64
 	r, w   [cacheSize][cacheWays]cacheEntry
 	s      [cacheSize]cacheEntry // shared chunks (native code only)
 	shFill bool                  // fill s (SetSharedFill)
+	p      [cacheSize][cacheWays]pagedEntry
+}
+
+// pagedEntry is cacheEntry for the paged table (the same layout).
+type pagedEntry struct {
+	tag uint64
+	p   *pchunk
+}
+
+// paged returns a's chunk when the paged table holds it and the n-byte
+// access at a (inside the chunk, n <= PageSize) may be done directly: its
+// first and last page are set in the pchunk's word for loads or stores.
+func (k *Cache) paged(a, n uint64, store bool) *chunk {
+	s := &k.p[cacheIndex(a)]
+	p := s[0].p
+	if s[0].tag != cacheTag(a) {
+		if s[1].tag != cacheTag(a) {
+			return nil
+		}
+		p = s[1].p
+	}
+	w := p.r
+	if store {
+		w = p.w
+	}
+	o := a & chunkMask
+	if w>>(o/PageSize)&(w>>((o+n-1)/PageSize))&1 == 0 {
+		return nil
+	}
+	return p.c
+}
+
+// fillPaged enters a's paged chunk into the paged table after a slow-path
+// access at a, like loadSlow (the slot keeps the two chunks filled last; an
+// entry of a's chunk is replaced in place: its pchunk may be a dropped one).
+// It runs after the slow path's Sync.
+func (k *Cache) fillPaged(m *Memory, a uint64) {
+	p := m.paged[a>>ChunkBits]
+	if p == nil {
+		return
+	}
+	s := &k.p[cacheIndex(a)]
+	e := pagedEntry{cacheTag(a), p}
+	switch e.tag {
+	case s[0].tag:
+		s[0] = e
+	case s[1].tag:
+		s[1] = e
+	default:
+		s[1] = s[0]
+		s[0] = e
+	}
+}
+
+// fillSlow follows a Memory slow-path access at a and its Sync: the chunk
+// enters the table for its kind (a full private chunk was entered by
+// loadSlow/storeSlow already, or will be at the next miss).
+func (k *Cache) fillSlow(m *Memory, a uint64) {
+	k.fillShared(m, a)
+	k.fillPaged(m, a)
 }
 
 const (
@@ -93,7 +162,7 @@ func (k *Cache) loadSlow(m *Memory, a uint64) *chunk {
 	g := m.gen.Load()
 	c := m.lookup(a)
 	if c != nil {
-		k.reset(g)
+		k.reset(m, g)
 		s := &k.r[cacheIndex(a)]
 		s[1] = s[0]
 		s[0] = cacheEntry{cacheTag(a), c}
@@ -116,7 +185,7 @@ func (k *Cache) storeSlow(m *Memory, a uint64) *chunk {
 	g := m.gen.Load()
 	c := m.wlookup(a)
 	if c != nil {
-		k.reset(g)
+		k.reset(m, g)
 		s := &k.w[cacheIndex(a)]
 		s[1] = s[0]
 		s[0] = cacheEntry{cacheTag(a), c}
@@ -126,13 +195,35 @@ func (k *Cache) storeSlow(m *Memory, a uint64) *chunk {
 
 // Sync discards the entries if m's generation changed since they were filled
 // (or they belong to another Memory).
-func (k *Cache) Sync(m *Memory) { k.reset(m.gen.Load()) }
+func (k *Cache) Sync(m *Memory) { k.reset(m, m.gen.Load()) }
 
-// reset empties the cache unless it was filled under generation g.
-func (k *Cache) reset(g uint64) {
-	if k.gen != g {
-		*k = Cache{gen: g, shFill: k.shFill}
+// reset empties the cache unless it was filled under generation g of m. A
+// generation that differs only by evictions (Memory.evict) discards just the
+// evicted chunks, while m still lists them all.
+func (k *Cache) reset(m *Memory, g uint64) {
+	if k.gen == g {
+		return
 	}
+	if g>>genEvBits != k.gen>>genEvBits || g-k.gen > uint64(len(m.ev)) {
+		*k = Cache{gen: g, shFill: k.shFill}
+		return
+	}
+	for i := k.gen; i != g; i++ {
+		cn := m.ev[i%uint64(len(m.ev))]
+		s, tag := cn&cacheMask, ^cn
+		for w := range cacheWays {
+			if k.r[s][w].tag == tag {
+				k.r[s][w] = cacheEntry{}
+			}
+			if k.w[s][w].tag == tag {
+				k.w[s][w] = cacheEntry{}
+			}
+			if k.p[s][w].tag == tag { // the record of an earlier paged period
+				k.p[s][w] = pagedEntry{}
+			}
+		}
+	}
+	k.gen = g
 }
 
 // SetSharedFill enables or disables filling the shared table; disabling it
@@ -181,18 +272,39 @@ func (k *Cache) fillShared(m *Memory, a uint64) {
 	if c == nil {
 		return
 	}
-	k.reset(g)
+	k.reset(m, g)
 	k.s[cacheIndex(a)] = cacheEntry{cacheTag(a), c}
 	sharedFills.Add(1)
 }
 
-// genSeq hands out generations (Memory.newGen).
+// genSeq hands out generations (Memory.newGen). A generation is a number of
+// the sequence in the bits above genEvBits and, below, the count of single
+// chunks evicted since (Memory.evict).
 var genSeq atomic.Uint64
 
-func (m *Memory) newGen() { m.gen.Store(genSeq.Add(1)) }
+const genEvBits = 16
+
+func (m *Memory) newGen() { m.gen.Store(genSeq.Add(1) << genEvBits) }
+
+// evict tells the Caches that the chunk at a left l1 and w1 without
+// discarding their other entries: the generation counts one eviction more,
+// and a Cache that is behind by no more than the evictions m remembers drops
+// those chunks at its next reset; any other gets a new generation's
+// treatment. Like every change of the tables it is made by the goroutine
+// that owns the address space at that moment (the Cache comment above).
+func (m *Memory) evict(a uint64) {
+	g := m.gen.Load()
+	if g&(1<<genEvBits-1) == 1<<genEvBits-1 {
+		m.newGen()
+		return
+	}
+	m.ev[g%uint64(len(m.ev))] = a >> ChunkBits
+	m.gen.Store(g + 1)
+}
 
 // The accessors below are Memory.R8 .. Memory.W64 with cached lookups. They
-// are too big to inline; see Hit64 for hit paths that do.
+// are too big to inline; see Hit64 for hit paths that do. Their slow halves
+// probe way 1, the chunk tables and then the paged table (paged).
 
 func (k *Cache) R8(m *Memory, a uint64) uint8 {
 	if c := k.load(m, a); c != nil {
@@ -205,9 +317,12 @@ func (k *Cache) r8Slow(m *Memory, a uint64) uint8 {
 	if c := k.loadSlow(m, a); c != nil {
 		return c[a&chunkMask]
 	}
+	if c := k.paged(a, 1, false); c != nil {
+		return c[a&chunkMask]
+	}
 	v := uint8(m.readSlow(a, 1))
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 	return v
 }
 
@@ -225,10 +340,13 @@ func (k *Cache) r16Slow(m *Memory, a uint64) uint16 {
 		if c := k.loadSlow(m, a); c != nil {
 			return ld16(c, o)
 		}
+		if c := k.paged(a, 2, false); c != nil {
+			return ld16(c, o)
+		}
 	}
 	v := uint16(m.readSlow(a, 2))
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 	return v
 }
 
@@ -246,10 +364,13 @@ func (k *Cache) r32Slow(m *Memory, a uint64) uint32 {
 		if c := k.loadSlow(m, a); c != nil {
 			return ld32(c, o)
 		}
+		if c := k.paged(a, 4, false); c != nil {
+			return ld32(c, o)
+		}
 	}
 	v := uint32(m.readSlow(a, 4))
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 	return v
 }
 
@@ -267,10 +388,13 @@ func (k *Cache) r64Slow(m *Memory, a uint64) uint64 {
 		if c := k.loadSlow(m, a); c != nil {
 			return ld64(c, o)
 		}
+		if c := k.paged(a, 8, false); c != nil {
+			return ld64(c, o)
+		}
 	}
 	v := m.readSlow(a, 8)
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 	return v
 }
 
@@ -287,9 +411,13 @@ func (k *Cache) w8Slow(m *Memory, a uint64, v uint8) {
 		c[a&chunkMask] = v
 		return
 	}
+	if c := k.paged(a, 1, true); c != nil {
+		c[a&chunkMask] = v
+		return
+	}
 	m.writeSlow(a, 1, uint64(v))
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 }
 
 func (k *Cache) W16(m *Memory, a uint64, v uint16) {
@@ -308,10 +436,14 @@ func (k *Cache) w16Slow(m *Memory, a uint64, v uint16) {
 			st16(c, o, v)
 			return
 		}
+		if c := k.paged(a, 2, true); c != nil {
+			st16(c, o, v)
+			return
+		}
 	}
 	m.writeSlow(a, 2, uint64(v))
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 }
 
 func (k *Cache) W32(m *Memory, a uint64, v uint32) {
@@ -330,10 +462,14 @@ func (k *Cache) w32Slow(m *Memory, a uint64, v uint32) {
 			st32(c, o, v)
 			return
 		}
+		if c := k.paged(a, 4, true); c != nil {
+			st32(c, o, v)
+			return
+		}
 	}
 	m.writeSlow(a, 4, uint64(v))
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 }
 
 func (k *Cache) W64(m *Memory, a uint64, v uint64) {
@@ -352,10 +488,14 @@ func (k *Cache) w64Slow(m *Memory, a uint64, v uint64) {
 			st64(c, o, v)
 			return
 		}
+		if c := k.paged(a, 8, true); c != nil {
+			st64(c, o, v)
+			return
+		}
 	}
 	m.writeSlow(a, 8, v)
 	k.Sync(m)
-	k.fillShared(m, a)
+	k.fillSlow(m, a)
 }
 
 // Hit64, Hit32, Hit8, Put64, Put32 and Put8 are the hit paths of R64, R32,

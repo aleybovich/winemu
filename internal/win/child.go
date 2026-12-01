@@ -145,7 +145,7 @@ func init() {
 		return e.runSystem(e.WStr(e.Arg(0)))
 	})
 	popen := func(e *Emu, cmd, mode string) uint64 {
-		pb := newKernelPipe(e.k)
+		pb := newKernelPipe(e.k, 0)
 		r, w := &fileObj{pipe: pb, kind: filePipe}, &fileObj{pipe: pb, pipeW: true, kind: filePipe}
 		read := strings.HasPrefix(mode, "r")
 		var std [3]any

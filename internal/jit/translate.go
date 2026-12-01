@@ -440,6 +440,7 @@ type emitter struct {
 	shLabel a64.Label    // shPrivate: where the first lookup's tag miss goes
 	tails   []sharedTail // out-of-line code emitted by translate's Tail (emitTail)
 	ways    []wayTail    // second-way probes of the lookups, emitted by translate's Tail (emitWay)
+	fpTails []fpTail     // bail-outs and zero tests of floating-point ops (emitFPTail)
 
 	// dead record stores (deadrec.go): the op being emitted and the
 	// translator's per-op modes and deferred records
@@ -1005,31 +1006,238 @@ func (e *emitter) tagCheck(table uintptr, miss a64.Label) {
 }
 
 // wayTail is the out-of-line probe of the second entry of a slot of the load
-// or store table, entered from a lookup whose first entry missed (emitWay).
+// or store table, entered from a lookup whose first entry missed (emitWay),
+// and behind it the call of the paged-table probe (emitPagedHelper).
 type wayTail struct {
 	lab, back, miss a64.Label
 	table           uintptr
+	n               int       // the access width
+	ctr             uintptr   // the lookup's access counter
+	done            a64.Label // behind the lookup and the anchor it made (pagedDone)
+	anc             bool      // the lookup made the anchor: a paged hit leaves none
+	fix             a64.Label // anc: the anchor's "MOV X16, #0; B done", when it has one (hasFix)
+	hasFix          bool
 }
 
-// emitWay emits the second-way probe t (translate's Tail):
+// emitWay emits the second-way probe t (translate's Tail) and, behind it,
+// the call of the executor's paged-table probe for a chunk that is in
+// neither entry (docs/jit.md "Paged chunks"):
 //
 //	ADD  X9, X9, #16            the slot's second entry
 //	LDR  X11, [X9, #table+tag] ; EON X11, X11, X6, LSR #16
-//	CBNZ X11, miss              in neither entry: the lookup's miss
-//	B    back                   into the lookup, X9 = the entry that hit
+//	CBZ  X11, back              into the lookup, X9 = the entry that hit
+//	ADR  X8, ret                in neither entry: the paged table
+//	LDR  X11, [X19, #helper]    (cpu.JITExit.Paged: table and width)
+//	BR   X11                    comes back to ret (miss) or ret+4 (hit)
+//	ret: B miss                 the lookup's miss
+//	(counter, as lookupAt)
+//	B    done                   X8 = chunk, X10 = offset, as the lookup leaves
+//	                            them; behind the lookup and its anchor code
+//
+// A lookup that made the anchor leaves none after a paged hit (the pages of
+// the anchor's range may differ): B fix (the anchor's own MOV X16, #0; B
+// done, emitFix) in place of B done, or MOV X16, #0 before it.
+//
+// The probe is not part of the translation: one copy per executor
+// (Executor.paged), reached through the state, so translations stay
+// position independent (templates) and a lookup costs four instructions
+// more than its second-way probe alone.
 func (e *emitter) emitWay(t wayTail) {
-	e.a.Bind(t.lab)
-	e.a.ADDImm(rEnt, rEnt, uint64(e.l.CacheEntrySize))
-	e.tagCheck(t.table, t.miss)
-	e.a.B(t.back)
+	a := e.a
+	a.Bind(t.lab)
+	a.ADDImm(rEnt, rEnt, uint64(e.l.CacheEntrySize))
+	a.LDR(rHit, a64.Off(rEnt, int64(t.table+e.l.CacheTag)))
+	a.EONShift(rHit, rHit, rM, a64.LSR, chunkBits)
+	a.CBZ(rHit, t.back)
+	c, ok := pagedClass(t.n)
+	if !ok {
+		e.err = fmt.Errorf("jit: no paged probe for an access of %d bytes", t.n)
+		return
+	}
+	ret := a.NewLabel()
+	a.ADR(rHost, ret)
+	a.LDR(rHit, e.off(e.l.ExitPaged+8*uintptr(e.storeKind(t.table)*cpu.JITPagedClasses+c)))
+	a.BR(rHit)
+	a.Bind(ret)
+	a.B(t.miss)
+	if e.count {
+		a.LDR(rHit, e.off(t.ctr))
+		a.ADDImm(rHit, rHit, 1)
+		a.STR(rHit, e.off(t.ctr))
+	}
+	if t.hasFix {
+		a.B(t.fix)
+		return
+	}
+	if t.anc {
+		a.MovImm(rAnc, 0)
+	}
+	a.B(t.done)
+}
+
+// storeKind is 1 for the store table, 0 for the load table.
+func (e *emitter) storeKind(table uintptr) int {
+	if table == e.l.StoreTable {
+		return 1
+	}
+	return 0
+}
+
+// pagedClass is the index of the paged probe for an access of n bytes
+// (cpu.JITExit.Paged): the probe of class c serves accesses of up to 1<<c
+// bytes.
+func pagedClass(n int) (int, bool) {
+	c := bits.Len(uint(n - 1))
+	return c, n >= 1 && c < cpu.JITPagedClasses
+}
+
+// emitPagedHelper emits the probe of the paged table (mem.Cache,
+// mem.CacheLayout.Paged; docs/jit.md "Paged chunks") for loads (kind 0) or
+// stores (1) of up to n bytes at the guest address in X6, called by a lookup
+// whose chunk is in neither entry of its slot (emitWay) with its return pair
+// in X8. A chunk with an uncommitted page is served here when the page of
+// the access is set in the chunk's live page word for loads or stores, read
+// now. Everything else is the lookup's miss: Go then faults at the exact
+// address, or does what the word excludes.
+//
+//	UBFX X9, X6, #16, #6 ; ADD X9, X19, X9, LSL #5     the slot (cacheProbe)
+//	LDR  X11, [X9, #paged+tag] ; EON X11, X11, X6, LSR #16
+//	CBZ  X11, hit
+//	ADD  X9, X9, #16            the second entry
+//	LDR  X11, [X9, #paged+tag] ; EON X11, X11, X6, LSR #16
+//	CBNZ X11, out
+//	hit:
+//	LDR  X9, [X9, #paged+chunk] the chunk's page record
+//	LDRH W11, [X9, #word]       pages a load / a store may access
+//	UBFX X10, X6, #12, #4       the page of the address
+//	LSRV W11, W11, W10
+//	TBZ  W11, #0, out           not this page
+//	AND  X10, X6, #0xfff        (n > 1) an access across the page end
+//	ADD  X10, X10, #n-1         goes to Go as well (the next page may
+//	TBNZ X10, #12, out          not be accessible)
+//	AND  X10, X6, #0xffff       as the lookup leaves them: the offset in
+//	ADD  X11, X8, #4            the chunk and the host chunk base
+//	LDR  X8, [X9, #chunk]
+//	BR   X11                    the hit return
+//	out: BR X8                  the miss return
+//
+// Like the lookup it changes no flags and nothing guest-visible; it uses
+// X8-X11 (which the lookup sets after it) and holds no address, so one copy
+// serves every space of the executor.
+func emitPagedHelper(a *a64.Asm, l *cpu.CPULayout, kind, n int) {
+	hit, out := a.NewLabel(), a.NewLabel()
+	entSh := uint(bits.TrailingZeros64(uint64(l.CacheEntrySize)))
+	tag := a64.Off(rEnt, int64(l.PagedTable+l.CacheTag))
+	a.UBFX(rEnt, rM, chunkBits, cpu.JITCacheBits)
+	a.ADDShift(rEnt, StateReg, rEnt, a64.LSL, entSh+1)
+	a.LDR(rHit, tag)
+	a.EONShift(rHit, rHit, rM, a64.LSR, chunkBits)
+	a.CBZ(rHit, hit)
+	a.ADDImm(rEnt, rEnt, uint64(l.CacheEntrySize))
+	a.LDR(rHit, tag)
+	a.EONShift(rHit, rHit, rM, a64.LSR, chunkBits)
+	a.CBNZ(rHit, out)
+	a.Bind(hit)
+	a.LDR(rEnt, a64.Off(rEnt, int64(l.PagedTable+l.CacheChunk)))
+	word := l.PagedLoad
+	if kind == 1 {
+		word = l.PagedStore
+	}
+	a.LDRH(rHit.W(), a64.Off(rEnt, int64(word)))
+	a.UBFX(rOff, rM, pageBits, chunkBits-pageBits)
+	a.LSRV(rHit.W(), rHit.W(), rOff.W())
+	a.TBZ(rHit, 0, out)
+	if n > 1 {
+		a.ANDImm(rOff, rM, 1<<pageBits-1)
+		a.ADDImm(rOff, rOff, uint64(n-1))
+		a.TBNZ(rOff, pageBits, out)
+	}
+	a.ANDImm(rOff, rM, cpu.JITChunkMask)
+	a.ADDImm(rHit, rHost, 4)
+	a.LDR(rHost, a64.Off(rEnt, int64(l.PagedChunk)))
+	a.BR(rHit)
+	a.Bind(out)
+	a.BR(rHost)
+}
+
+// emitLookupHelper emits the complete lookup of an access of up to n bytes
+// at the guest address in X6 in the load (kind 0) or store (1) table, for
+// callers that are out of line already (the full path of a reused access,
+// emitReuse): lookupAt, emitWay and, at paged, the paged-table probe for the
+// same table and width, as one subroutine with the return pair of
+// emitPagedHelper in X8 (X8: miss, also for an access that straddles the
+// chunk end, which every miss path sends to the slow path; X8+4: hit with
+// X8 = chunk and X10 = offset).
+//
+//	UBFX X9, X6, #16, #6 ; ADD X9, X19, X9, LSL #5     the slot (cacheProbe)
+//	LDR  X11, [X9, #table+tag] ; EON X11, X11, X6, LSR #16
+//	CBZ  X11, hit
+//	ADD  X9, X9, #16            the second entry
+//	LDR  X11, [X9, #table+tag] ; EON X11, X11, X6, LSR #16
+//	CBNZ X11, paged             in neither: the paged probe returns for us
+//	hit:
+//	AND  X10, X6, #0xffff
+//	ADD  X11, X10, #n-1         (n > 1)
+//	TBNZ X11, #16, out          (n > 1) straddles
+//	ADD  X11, X8, #4
+//	LDR  X8, [X9, #table+chunk]
+//	BR   X11
+//	out: BR X8
+func emitLookupHelper(a *a64.Asm, l *cpu.CPULayout, kind, n int, paged a64.Label) {
+	hit, out := a.NewLabel(), a.NewLabel()
+	table := l.LoadTable
+	if kind == 1 {
+		table = l.StoreTable
+	}
+	entSh := uint(bits.TrailingZeros64(uint64(l.CacheEntrySize)))
+	tag := a64.Off(rEnt, int64(table+l.CacheTag))
+	a.UBFX(rEnt, rM, chunkBits, cpu.JITCacheBits)
+	a.ADDShift(rEnt, StateReg, rEnt, a64.LSL, entSh+1)
+	a.LDR(rHit, tag)
+	a.EONShift(rHit, rHit, rM, a64.LSR, chunkBits)
+	a.CBZ(rHit, hit)
+	a.ADDImm(rEnt, rEnt, uint64(l.CacheEntrySize))
+	a.LDR(rHit, tag)
+	a.EONShift(rHit, rHit, rM, a64.LSR, chunkBits)
+	a.CBNZ(rHit, paged)
+	a.Bind(hit)
+	a.ANDImm(rOff, rM, cpu.JITChunkMask)
+	if n > 1 {
+		a.ADDImm(rHit, rOff, uint64(n-1))
+		a.TBNZ(rHit, chunkBits, out)
+	}
+	a.ADDImm(rHit, rHost, 4)
+	a.LDR(rHost, a64.Off(rEnt, int64(table+l.CacheChunk)))
+	a.BR(rHit)
+	a.Bind(out)
+	a.BR(rHost)
+}
+
+// pageBits is log2 of the page size (the unit of mem's commit state).
+const pageBits = 12
+
+// pagedDone ends the lookup w (lookupAt's result) and the anchor code that
+// followed it (anc: an anchor was made; nf: len(e.fixes) before it): a hit
+// in the paged table continues here.
+func (e *emitter) pagedDone(w int, anc bool, nf int) {
+	if w < 0 {
+		return
+	}
+	t := &e.ways[w]
+	t.anc = anc
+	if anc && len(e.fixes) > nf {
+		t.fix, t.hasFix = e.fixes[nf].lab, true
+	}
+	e.a.Bind(t.done)
 }
 
 // lookup emits the inline lookup of the n-byte access at guest address rM in
 // the table at byte offset table of the CPU (mem.CacheTables):
 //
 //	(cacheProbe: 5 instructions; a miss goes to the out-of-line probe of
-//	 the slot's second entry, emitWay, which comes back here on a hit and
-//	 goes to slow otherwise)
+//	 the slot's second entry, emitWay, which comes back here on a hit; else
+//	 the paged table, emitPagedHelper, which continues behind the lookup on
+//	 a hit and goes to slow otherwise)
 //	AND  X10, X6, #0xffff       offset in the chunk
 //	ADD  X11, X10, #n-1         (n > 1) last byte's offset;
 //	TBNZ X11, #16, slow         (n > 1) beyond the chunk: straddles
@@ -1063,21 +1271,26 @@ func (e *emitter) lookup(table uintptr, n int, slow a64.Label, ctr uintptr) {
 		if e.acc.looked || e.acc.table != table || e.acc.n != n {
 			e.err = errors.New("jit: reused access does not match its lookup")
 		}
-		e.acc.looked, e.acc.miss, e.acc.slow, e.acc.ctr = true, miss, slow, ctr
+		e.acc.looked, e.acc.miss, e.acc.ctr = true, miss, ctr
 		e.rf = memRefState{}
 		return
 	}
-	e.lookupAt(table, n, miss, slow, ctr)
-	e.makeAnchor(table, n)
+	w := e.lookupAt(table, n, miss, slow, ctr)
+	nf := len(e.fixes)
+	e.pagedDone(w, e.makeAnchor(table, n), nf)
 }
 
 // lookupAt is the lookup in the private table: a tag miss in both entries
-// goes to miss, a straddling access to slow.
-func (e *emitter) lookupAt(table uintptr, n int, miss, slow a64.Label, ctr uintptr) {
+// goes to the paged table and from there to miss (emitWay), a straddling
+// access to slow. The caller ends it with pagedDone (the result is its
+// argument).
+func (e *emitter) lookupAt(table uintptr, n int, miss, slow a64.Label, ctr uintptr) int {
 	a := e.a
 	entSh := uint(bits.TrailingZeros64(uint64(e.l.CacheEntrySize)))
+	w := -1
 	if e.l.CacheWays == 2 {
-		t := wayTail{lab: a.NewLabel(), back: a.NewLabel(), miss: miss, table: table}
+		t := wayTail{lab: a.NewLabel(), back: a.NewLabel(), miss: miss, table: table, n: n, ctr: ctr, done: a.NewLabel()}
+		w = len(e.ways)
 		e.ways = append(e.ways, t)
 		e.cacheProbe(table, entSh+1, t.lab)
 		a.Bind(t.back)
@@ -1095,6 +1308,7 @@ func (e *emitter) lookupAt(table uintptr, n int, miss, slow a64.Label, ctr uintp
 		a.ADDImm(rHit, rHit, 1)
 		a.STR(rHit, e.off(ctr))
 	}
+	return w
 }
 
 // sharedProbe emits the lookup of the n-byte access at rM in the shared
@@ -2389,7 +2603,7 @@ func (tr *translator) body(a *a64.Asm, stubs []a64.Label) {
 	last := p.ops[p.n-1]
 	tr.deadRecords()
 	tr.planReuse()
-	tr.e = emitter{a: a, l: lay, pin: pinsOf(tr.l, lay), broken: tr.broken, count: tr.count, tails: tr.e.tails[:0], ways: tr.e.ways[:0],
+	tr.e = emitter{a: a, l: lay, pin: pinsOf(tr.l, lay), broken: tr.broken, count: tr.count, tails: tr.e.tails[:0], ways: tr.e.ways[:0], fpTails: tr.e.fpTails[:0],
 		recMode: tr.recMode, recs: tr.recs, plan: tr.ancPlan, ancOp: -1, reuses: tr.e.reuses[:0], fixes: tr.e.fixes[:0]}
 	e := &tr.e
 	tr.stubLabels = stubs
@@ -2449,8 +2663,11 @@ func (tr *translator) tail(a *a64.Asm) {
 	for _, f := range e.fixes {
 		e.emitFix(f)
 	}
-	for _, t := range e.ways { // second-way probes of the lookups (lookup)
+	for _, t := range e.ways { // second-way probes of the lookups (lookup), calls of the paged probe
 		e.emitWay(t)
+	}
+	for i := range e.fpTails {
+		e.emitFPTail(&e.fpTails[i])
 	}
 	for i := range p.n { // taken jcc: RIP = target, then its stub
 		if tr.sideStub[i] < 0 {

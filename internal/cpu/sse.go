@@ -27,9 +27,8 @@ const (
 // mandatory prefixes with which the opcode is an instruction of the emulated
 // CPU; any other prefix is #UD. 0: the opcode has no entry (sse decides, as
 // for the 66-only integer opcodes of sseInt). The forms that operate on MMX
-// registers are not implemented and so not in a set: the unprefixed integer
-// opcodes, CVTPI2PS/PD, CVT(T)PS/PD2PI, MOVQ2DQ, MOVDQ2Q, MOVNTQ; nor are
-// AMD's MOVNTSS/MOVNTSD (F3/F2 0F 2B).
+// registers are in mmxValid (mmx.go), and AMD's MOVNTSS/MOVNTSD (F3/F2 0F 2B)
+// in no set.
 var ssePfxValid = [256]uint8{
 	0x10: mAll, 0x11: mAll, // MOVUPS, MOVUPD, MOVSS, MOVSD
 	0x12: mAll,              // MOVLPS/MOVHLPS, MOVLPD, MOVSLDUP, MOVDDUP
@@ -62,7 +61,7 @@ var ssePfxValid = [256]uint8{
 	0x6F: m66 | mF3,                 // MOVDQA, MOVDQU
 	0x70: m66 | mF3 | mF2,           // PSHUFD, PSHUFHW, PSHUFLW
 	0x71: m66, 0x72: m66, 0x73: m66, // shifts by immediate
-	0x77: mNone,                                // EMMS
+	0x77: mNone,                                // EMMS (mmx.go)
 	0x7C: m66 | mF2,                            // HADDPD, HADDPS
 	0x7D: m66 | mF2,                            // HSUBPD, HSUBPS
 	0x7E: m66 | mF3,                            // MOVD/MOVQ r/m, xmm; MOVQ xmm, xmm/m64
@@ -179,18 +178,6 @@ func bmask(b bool) uint64 {
 	return 0
 }
 
-func (c *CPU) rcRound(v float64) float64 {
-	switch (c.MXCSR >> 13) & 3 {
-	case 0:
-		return math.RoundToEven(v)
-	case 1:
-		return math.Floor(v)
-	case 2:
-		return math.Ceil(v)
-	}
-	return math.Trunc(v)
-}
-
 func cvtI32(v float64) uint32 {
 	if math.IsNaN(v) || v >= 2147483648 || v < -2147483648 {
 		return 0x80000000
@@ -202,28 +189,6 @@ func cvtI64(v float64) uint64 {
 		return 0x8000000000000000
 	}
 	return uint64(int64(v))
-}
-
-func fcmp(pred uint8, a, b float64) bool {
-	un := math.IsNaN(a) || math.IsNaN(b)
-	switch pred & 7 {
-	case 0:
-		return a == b
-	case 1:
-		return a < b
-	case 2:
-		return a <= b
-	case 3:
-		return un
-	case 4:
-		return a != b
-	case 5:
-		return !(a < b)
-	case 6:
-		return !(a <= b)
-	default:
-		return !un
-	}
 }
 
 func fminS(a, b float64) float64 {
@@ -271,9 +236,6 @@ func nanResult32(r, a, b float32) float32 {
 	return math.Float32frombits(defaultNaN32)
 }
 
-func sqrt64(x float64) float64 { return nanResult64(math.Sqrt(x), x, x) }
-func sqrt32(x float32) float32 { return nanResult32(float32(math.Sqrt(float64(x))), x, x) }
-
 func farith(op uint8, a, b float64) float64 {
 	switch op {
 	case 0x58:
@@ -315,6 +277,9 @@ func farith32(op uint8, a, b float32) float32 {
 }
 
 func (c *CPU) sse(op uint8) {
+	if c.lock { // no instruction of these maps can be locked
+		c.ud()
+	}
 	switch op {
 	case 0x38:
 		c.sse38()
@@ -324,18 +289,22 @@ func (c *CPU) sse(op uint8) {
 		return
 	}
 	pf := c.ssePfx()
+	if mmxValid[op]&(1<<pf) != 0 {
+		c.mmx(op, pf)
+		return
+	}
 	if m := ssePfxValid[op]; m != 0 && m&(1<<pf) == 0 {
 		c.ud()
 	}
 	// opcodes with a GPR destination or immediate need special decode
 	switch op {
-	case 0x77: // EMMS has no ModRM byte: every x87 tag becomes empty
-		c.FPU.Valid = [8]bool{}
-		return
 	case 0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6:
 		c.decodeModRM(1)
 	default:
 		c.decodeModRM(0)
+	}
+	if c.sseExact(op, pf) { // the floating-point instructions: fpx.go
+		return
 	}
 	d := &c.X[c.reg&15]
 	switch op {
@@ -445,58 +414,6 @@ func (c *CPU) sse(op uint8) {
 			c.ud()
 		}
 		c.storeX(d, 16)
-	case 0x2A: // CVTSI2SS/SD
-		var v float64
-		var iv uint64
-		if c.rex&8 != 0 {
-			iv = c.rdRM(8)
-			v = float64(int64(iv))
-		} else {
-			iv = c.rdRM(4)
-			v = float64(int32(iv))
-		}
-		if pf == pF3 {
-			if c.rex&8 != 0 {
-				d.SetF32(0, float32(int64(iv)))
-			} else {
-				d.SetF32(0, float32(int32(iv)))
-			}
-		} else if pf == pF2 {
-			d.SetF64(0, v)
-		} else {
-			c.ud()
-		}
-	case 0x2C, 0x2D:
-		var v float64
-		if pf == pF3 {
-			s := c.src(4)
-			v = float64(s.F32(0))
-		} else if pf == pF2 {
-			s := c.src(8)
-			v = s.F64(0)
-		} else {
-			c.ud()
-		}
-		if op == 0x2C {
-			v = math.Trunc(v)
-		} else {
-			v = c.rcRound(v)
-		}
-		if c.rex&8 != 0 {
-			c.R[c.reg] = cvtI64(v)
-		} else {
-			c.R[c.reg] = uint64(cvtI32(v))
-		}
-	case 0x2E, 0x2F:
-		var a, b float64
-		if pf == p66 {
-			s := c.src(8)
-			a, b = d.F64(0), s.F64(0)
-		} else {
-			s := c.src(4)
-			a, b = float64(d.F32(0)), float64(s.F32(0))
-		}
-		c.fcomi(a, b)
 	case 0x50:
 		if c.isMem { // MOVMSKPS/PD take a register operand only
 			c.ud()
@@ -511,31 +428,37 @@ func (c *CPU) sse(op uint8) {
 			}
 		}
 		c.R[c.reg] = m
-	case 0x51, 0x52, 0x53:
-		fn64 := sqrt64
-		fn32 := sqrt32
-		if op == 0x52 {
-			fn32 = func(x float32) float32 { return nanResult32(float32(1/math.Sqrt(float64(x))), x, x) }
-		} else if op == 0x53 {
-			fn32 = func(x float32) float32 { return nanResult32(1/x, x, x) }
+	case 0x52, 0x53: // RSQRTPS/SS, RCPPS/SS
+		// they raise nothing and ignore the rounding control; DAZ applies,
+		// and a tiny RCP result is always a zero
+		daz := func(x float32) float32 {
+			if b := math.Float32bits(x); c.MXCSR&mxDAZ != 0 && b&0x7F800000 == 0 {
+				return math.Float32frombits(b & 0x80000000)
+			}
+			return x
 		}
-		switch pf {
-		case pNone:
+		fn32 := func(x float32) float32 {
+			x = daz(x)
+			return nanResult32(float32(1/math.Sqrt(float64(x))), x, x)
+		}
+		if op == 0x53 {
+			fn32 = func(x float32) float32 {
+				x = daz(x)
+				r := nanResult32(1/x, x, x)
+				if b := math.Float32bits(r); b&0x7F800000 == 0 {
+					return math.Float32frombits(b & 0x80000000)
+				}
+				return r
+			}
+		}
+		if pf == pNone {
 			s := c.src(16)
 			for i := 0; i < 4; i++ {
 				d.SetF32(i, fn32(s.F32(i)))
 			}
-		case p66:
-			s := c.src(16)
-			for i := 0; i < 2; i++ {
-				d.SetF64(i, fn64(s.F64(i)))
-			}
-		case pF3:
+		} else {
 			s := c.src(4)
 			d.SetF32(0, fn32(s.F32(0)))
-		case pF2:
-			s := c.src(8)
-			d.SetF64(0, fn64(s.F64(0)))
 		}
 	case 0x54, 0x55, 0x56, 0x57, 0xDB, 0xDF, 0xEB, 0xEF:
 		s := c.src(16)
@@ -549,59 +472,6 @@ func (c *CPU) sse(op uint8) {
 			*d = mapQ(&a, &s, func(x, y uint64) uint64 { return x | y })
 		default:
 			*d = mapQ(&a, &s, func(x, y uint64) uint64 { return x ^ y })
-		}
-	case 0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F:
-		switch pf {
-		case pNone:
-			s := c.src(16)
-			for i := 0; i < 4; i++ {
-				d.SetF32(i, farith32(op, d.F32(i), s.F32(i)))
-			}
-		case p66:
-			s := c.src(16)
-			for i := 0; i < 2; i++ {
-				d.SetF64(i, farith(op, d.F64(i), s.F64(i)))
-			}
-		case pF3:
-			s := c.src(4)
-			d.SetF32(0, farith32(op, d.F32(0), s.F32(0)))
-		case pF2:
-			s := c.src(8)
-			d.SetF64(0, farith(op, d.F64(0), s.F64(0)))
-		}
-	case 0x5A:
-		switch pf {
-		case pNone: // CVTPS2PD
-			s := c.src(8)
-			a, b := s.F32(0), s.F32(1)
-			d.SetF64(0, float64(a))
-			d.SetF64(1, float64(b))
-		case p66: // CVTPD2PS
-			s := c.src(16)
-			a, b := s.F64(0), s.F64(1)
-			d.SetF32(0, float32(a))
-			d.SetF32(1, float32(b))
-			d.SetQ(1, 0)
-		case pF3:
-			s := c.src(4)
-			d.SetF64(0, float64(s.F32(0)))
-		case pF2:
-			s := c.src(8)
-			d.SetF32(0, float32(s.F64(0)))
-		}
-	case 0x5B:
-		s := c.src(16)
-		for i := 0; i < 4; i++ {
-			switch pf {
-			case pNone:
-				d.SetF32(i, float32(int32(s.D(i))))
-			case p66:
-				d.SetD(i, cvtI32(c.rcRound(float64(s.F32(i)))))
-			case pF3:
-				d.SetD(i, cvtI32(math.Trunc(float64(s.F32(i)))))
-			default:
-				c.ud()
-			}
 		}
 	case 0x6E: // MOVD/MOVQ xmm, r/m
 		if pf != p66 {
@@ -658,63 +528,6 @@ func (c *CPU) sse(op uint8) {
 			c.ud()
 		}
 		*d = c.src(16)
-	case 0x7C, 0x7D: // HADD/HSUB
-		s := c.src(16)
-		a := *d
-		ar := uint8(0x58) // farith op: ADD, or SUB for HSUB
-		if op == 0x7D {
-			ar = 0x5C
-		}
-		if pf == p66 {
-			f := func(x, y float64) float64 { return farith(ar, x, y) }
-			d.SetF64(0, f(a.F64(0), a.F64(1)))
-			d.SetF64(1, f(s.F64(0), s.F64(1)))
-		} else {
-			f := func(x, y float32) float32 { return farith32(ar, x, y) }
-			d.SetF32(0, f(a.F32(0), a.F32(1)))
-			d.SetF32(1, f(a.F32(2), a.F32(3)))
-			d.SetF32(2, f(s.F32(0), s.F32(1)))
-			d.SetF32(3, f(s.F32(2), s.F32(3)))
-		}
-	case 0xD0: // ADDSUB
-		s := c.src(16)
-		if pf == p66 {
-			d.SetF64(0, farith(0x5C, d.F64(0), s.F64(0)))
-			d.SetF64(1, farith(0x58, d.F64(1), s.F64(1)))
-		} else {
-			for i := 0; i < 4; i++ {
-				if i&1 == 0 {
-					d.SetF32(i, farith32(0x5C, d.F32(i), s.F32(i)))
-				} else {
-					d.SetF32(i, farith32(0x58, d.F32(i), s.F32(i)))
-				}
-			}
-		}
-	case 0xC2:
-		var s Vec
-		switch pf {
-		case pNone, p66:
-			s = c.src(16)
-		case pF3:
-			s = c.src(4)
-		default:
-			s = c.src(8)
-		}
-		pred := c.f8()
-		switch pf {
-		case pNone:
-			for i := 0; i < 4; i++ {
-				d.SetD(i, uint32(bmask(fcmp(pred, float64(d.F32(i)), float64(s.F32(i))))))
-			}
-		case p66:
-			for i := 0; i < 2; i++ {
-				d.SetQ(i, bmask(fcmp(pred, d.F64(i), s.F64(i))))
-			}
-		case pF3:
-			d.SetD(0, uint32(bmask(fcmp(pred, float64(d.F32(0)), float64(s.F32(0))))))
-		default:
-			d.SetQ(0, bmask(fcmp(pred, d.F64(0), s.F64(0))))
-		}
 	case 0xC4: // PINSRW
 		v := c.rdRM(2)
 		i := int(c.f8() & 7)
@@ -994,19 +807,10 @@ func (c *CPU) sseInt(op uint8, a, s *Vec) Vec {
 		return mapB(a, s, func(x, y uint8) uint8 { return uint8((uint16(x) + uint16(y) + 1) >> 1) })
 	case 0xE3:
 		return mapW(a, s, func(x, y uint16) uint16 { return uint16((uint32(x) + uint32(y) + 1) >> 1) })
-	case 0xE6:
+	case 0xE6: // CVTDQ2PD (CVTTPD2DQ and CVTPD2DQ: sseExact)
 		var r Vec
-		switch c.ssePfx() {
-		case p66: // CVTTPD2DQ
-			r.SetD(0, cvtI32(math.Trunc(s.F64(0))))
-			r.SetD(1, cvtI32(math.Trunc(s.F64(1))))
-		case pF2: // CVTPD2DQ
-			r.SetD(0, cvtI32(c.rcRound(s.F64(0))))
-			r.SetD(1, cvtI32(c.rcRound(s.F64(1))))
-		case pF3: // CVTDQ2PD
-			r.SetF64(0, float64(int32(s.D(0))))
-			r.SetF64(1, float64(int32(s.D(1))))
-		}
+		r.SetF64(0, float64(int32(s.D(0))))
+		r.SetF64(1, float64(int32(s.D(1))))
 		return r
 	case 0xE8:
 		return mapB(a, s, func(x, y uint8) uint8 { return satSB(int32(int8(x)) - int32(int8(y))) })
@@ -1100,6 +904,10 @@ func (c *CPU) sse38() {
 		} else {
 			c.wrMem(c.ea, sz, bswap(c.getReg(c.reg, sz), sz))
 		}
+		return
+	}
+	if c.ssePfx() == pNone && mmx38Valid(op) {
+		c.mmx38(op)
 		return
 	}
 	if c.ssePfx() != p66 { // F3/F2 make no instruction of these, with 66 or without
@@ -1368,6 +1176,10 @@ func bswap(v uint64, sz uint8) uint64 {
 
 func (c *CPU) sse3A() {
 	op := c.f8()
+	if c.ssePfx() == pNone && op == 0x0F {
+		c.mmxPalignr()
+		return
+	}
 	if c.ssePfx() != p66 { // as sse38
 		c.ud()
 	}
@@ -1443,37 +1255,8 @@ func (c *CPU) sse3A() {
 	a := *d
 	var r Vec
 	switch op {
-	case 0x08, 0x09, 0x0A, 0x0B: // ROUNDPS/PD/SS/SD
-		rnd := func(v float64) float64 {
-			mode := imm & 3
-			if imm&4 != 0 {
-				mode = uint8(c.MXCSR>>13) & 3
-			}
-			switch mode {
-			case 0:
-				return math.RoundToEven(v)
-			case 1:
-				return math.Floor(v)
-			case 2:
-				return math.Ceil(v)
-			}
-			return math.Trunc(v)
-		}
-		r = a
-		switch op {
-		case 0x08:
-			for i := 0; i < 4; i++ {
-				r.SetF32(i, float32(rnd(float64(s.F32(i)))))
-			}
-		case 0x09:
-			for i := 0; i < 2; i++ {
-				r.SetF64(i, rnd(s.F64(i)))
-			}
-		case 0x0A:
-			r.SetF32(0, float32(rnd(float64(s.F32(0)))))
-		default:
-			r.SetF64(0, rnd(s.F64(0)))
-		}
+	case 0x08, 0x09, 0x0A, 0x0B, 0x40, 0x41: // ROUNDPS/PD/SS/SD, DPPS, DPPD
+		r = c.sse3AExact(op, imm, &a, &s)
 	case 0x0C:
 		r = a
 		for i := 0; i < 4; i++ {
@@ -1503,30 +1286,6 @@ func (c *CPU) sse3A() {
 		for i := 0; i < 16; i++ {
 			if n+i < 32 {
 				r[i] = buf[n+i]
-			}
-		}
-	case 0x40: // DPPS
-		var sum float32
-		for i := 0; i < 4; i++ {
-			if imm&(0x10<<i) != 0 {
-				sum += float32(a.F32(i) * s.F32(i))
-			}
-		}
-		for i := 0; i < 4; i++ {
-			if imm&(1<<i) != 0 {
-				r.SetF32(i, sum)
-			}
-		}
-	case 0x41: // DPPD
-		var sum float64
-		for i := 0; i < 2; i++ {
-			if imm&(0x10<<i) != 0 {
-				sum += float64(a.F64(i) * s.F64(i))
-			}
-		}
-		for i := 0; i < 2; i++ {
-			if imm&(1<<i) != 0 {
-				r.SetF64(i, sum)
 			}
 		}
 	case 0x42: // MPSADBW

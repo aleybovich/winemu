@@ -14,7 +14,7 @@ Apple Silicon by translating it to native arm64 code), loads PE executables and
 DLLs itself, and implements the Windows system DLLs (kernel32, ntdll, the C
 runtime, Winsock, ...) in Go on top of the host system.
 
-The current version is 0.3.0 (unreleased); see [CHANGELOG.md](CHANGELOG.md).
+The current version is 0.3.1 (unreleased); see [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick start
 
@@ -55,7 +55,7 @@ winemu [options] program.exe [arguments...]
 |--------------------------|----------------|----------------------------------------|
 | macOS on Apple Silicon   | `jit`          | main platform                          |
 | macOS on Intel           | `block`        | builds                                 |
-| Linux                    | `block`        | builds; 0.3.0 has not been run there   |
+| Linux                    | `block`        | builds; 0.3.1 has not been run there   |
 
 `WINEMU_ENGINE` selects the engine ([docs/engine.md](docs/engine.md)):
 
@@ -113,7 +113,8 @@ A program's own DLLs are searched as on Windows: the program's directory,
 `PATH`; `LOAD_WITH_ALTERED_SEARCH_PATH`, the `LOAD_LIBRARY_SEARCH_*` flags,
 `SetDllDirectory`, `AddDllDirectory` and `SetDefaultDllDirectories` change the
 order the way they do there (`internal/win/dllsearch.go`). They are loaded
-and run for real (DllMain, TLS, exports, forwarders).
+and run for real (DllMain, TLS, exports, forwarders), and unloaded when the
+last reference goes (`internal/win/unload.go`).
 
 The Windows system DLLs, the UCRT (`api-ms-win-crt-*`, `ucrtbase.dll`),
 `msvcrt.dll` and the Visual C++ runtime (`vcruntime140*.dll`, `msvcp140*.dll`,
@@ -128,13 +129,15 @@ iostreams, `std::thread`), Go programs, and Win32 API and Winsock programs (see
 `testdata/src`). PostgreSQL 17 for Windows (create, start, query and stop a
 database) has an opt-in test.
 
-- **CPU**: x86-64 integer instructions, x87, SSE, SSE2, SSE3, SSSE3, SSE4.1,
+- **CPU**: x86-64 integer instructions, x87, MMX, SSE, SSE2, SSE3, SSSE3, SSE4.1,
   SSE4.2 (incl. `pcmpistri` & co.), POPCNT/LZCNT/TZCNT, CRC32, CMPXCHG16B.
+  SSE floating point follows MXCSR: rounding modes, DAZ/FTZ, the status flags and
+  unmasked exceptions (the CRT's math functions round to nearest and set no flags).
   Compared with real hardware by randomized instruction tests (`tools/cpudiff`),
   and the engines with each other.
 - **Executables**: PE32+ exe and DLL loading, relocations, imports by name and
   ordinal, forwarded exports, API sets, delay-loading, static TLS + callbacks,
-  `LoadLibrary`/`GetProcAddress`.
+  `LoadLibrary`/`GetProcAddress`/`FreeLibrary`.
 - **Exceptions**: real x64 SEH — unwind-info interpreter, `RtlDispatchException`
   semantics, vectored handlers, `RtlUnwindEx` with collided unwinds,
   `__C_specific_handler`, C++ exceptions of GCC/Clang programs, setjmp/longjmp,
@@ -216,7 +219,8 @@ database) has an opt-in test.
   opening or reading them fails.
 - **Page protection is not enforced**: `VirtualProtect` succeeds without changing
   anything, so writes to read-only memory, guard pages and no-access pages do not
-  fault.
+  fault. (Thread stacks do end in a guard area: endless recursion raises
+  `STATUS_STACK_OVERFLOW`; docs/engine.md "Thread stacks".)
 - **File locks and share modes** hold between the programs of one run only, not
   against host programs or another winemu.
 - **Console**: reading the screen buffer (`ReadConsoleOutput`), pseudo consoles

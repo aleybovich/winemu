@@ -2,6 +2,7 @@ package win
 
 import (
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -217,7 +218,7 @@ type mutexObj struct {
 }
 
 func (o *mutexObj) signaled(t *Thread) bool {
-	return o.owner == nil || o.owner == t || o.owner.gone.Load()
+	return o.owner == nil || o.owner == t || o.owner.gone.Load() || o.owner.endedFor(t)
 }
 func (o *mutexObj) acquire(t *Thread) {
 	if o.owner != t {
@@ -239,8 +240,17 @@ func (o *semObj) acquire(*Thread)       { o.count-- }
 // threadObj refers to a thread of any process.
 type threadObj struct{ t *Thread }
 
-func (o *threadObj) signaled(*Thread) bool { return o.t.gone.Load() }
-func (o *threadObj) acquire(*Thread)       {}
+func (o *threadObj) signaled(t *Thread) bool {
+	return o.t.gone.Load() || o.t.endedFor(t)
+}
+
+// endedFor reports a thread that has ended as far as by is concerned: by ends
+// their process.
+func (t *Thread) endedFor(by *Thread) bool {
+	return by != nil && by != t && by.emu == t.emu && by.emu.ldr.exitThread == by
+}
+
+func (o *threadObj) acquire(*Thread) {}
 
 // processObj refers to a process. self (with p == nil) means the process
 // that owns the handle.
@@ -301,6 +311,7 @@ type fileObj struct {
 	pos        int64 // used for directories / emulated
 	pipe       *pipeBuf
 	pipeW      bool
+	pipeNowait atomic.Bool // PIPE_NOWAIT (writes)
 	nul        bool
 	reg        bool // f is a regular host file (hostRegular at open): direct guest-memory I/O
 	dirEnts    []os.FileInfo
@@ -414,17 +425,40 @@ func (f *fileObj) closeHost() {
 
 // pipeBuf is an anonymous pipe. Kernel pipes (k != nil, CreatePipe/_popen)
 // connect processes: their ends live in different handle tables and their
-// state changes wake waiters in other processes.
+// state changes wake waiters in other processes. A write always puts all its
+// data into the pipe, so a reader gets at it whatever the size of the pipe;
+// a blocking WriteFile then waits (pipeWrite) until no more than size bytes
+// of the pipe up to the end of its data are unread. The C runtime's writes
+// and those of winemu itself, which cannot be executed again, do not wait.
 type pipeBuf struct {
-	mu      sync.Mutex
-	k       *Kernel
-	data    []byte
-	closedW bool
-	closedR bool
-	num     uint64
+	mu       sync.Mutex
+	k        *Kernel
+	data     []byte
+	closedW  bool
+	closedR  bool
+	num      uint64
+	size     int
+	put, got uint64       // bytes written and read in all
+	waiting  []*pipeWrite // writes that wait
 }
 
-func newKernelPipe(k *Kernel) *pipeBuf { return &pipeBuf{k: k} }
+// pipeWrite is a write that waits; its data ends at position end of the pipe.
+type pipeWrite struct {
+	p   *pipeBuf
+	end uint64
+}
+
+// defPipeSize is the size of a pipe created without one.
+const defPipeSize = 4096
+
+func newKernelPipe(k *Kernel, size uint32) *pipeBuf { return &pipeBuf{k: k, size: pipeSize(size)} }
+
+func pipeSize(n uint32) int {
+	if n == 0 {
+		return defPipeSize
+	}
+	return int(n)
+}
 
 // pipeIDs numbers anonymous pipes whose name is asked for.
 var pipeIDs atomic.Uint64
@@ -458,23 +492,69 @@ func (p *pipeBuf) read(b []byte) (n int, eof bool) {
 	p.mu.Lock()
 	n = copy(b, p.data)
 	p.data = p.data[n:]
+	p.got += uint64(n)
 	eof = n == 0 && p.closedW
+	wake := n > 0 && len(p.waiting) > 0
 	p.mu.Unlock()
+	if wake {
+		p.changed()
+	}
 	return n, eof
 }
 
-// write appends b; it fails when the read end is closed.
-func (p *pipeBuf) write(b []byte) bool {
+// write appends b; it fails when the read end is closed. With wait it returns
+// the rest of the write to wait for, if there is one.
+func (p *pipeBuf) write(b []byte, wait bool) (w *pipeWrite, ok bool) {
 	p.mu.Lock()
-	ok := !p.closedR
-	if ok {
+	if ok = !p.closedR; ok {
 		p.data = append(p.data, b...)
+		p.put += uint64(len(b))
+		if wait && len(b) > 0 {
+			if w = (&pipeWrite{p, p.put}); w.fits() {
+				w = nil
+			} else {
+				p.waiting = append(p.waiting, w)
+			}
+		}
 	}
 	p.mu.Unlock()
 	if ok {
 		p.changed()
 	}
-	return ok
+	return w, ok
+}
+
+// fits reports that w has no more to wait for; the caller holds p.mu.
+func (w *pipeWrite) fits() bool { return w.end <= w.p.got+uint64(w.p.size) }
+
+// ready reports that w need not wait any longer.
+func (w *pipeWrite) ready() bool {
+	p := w.p
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return w.fits() || p.closedR || p.closedW
+}
+
+// finish ends the wait of w, the write of n bytes, and reports whether it got
+// through. If it was cancelled or the read end is closed it did not, and what
+// is unread of it is taken back.
+func (w *pipeWrite) finish(n int, cancelled bool) bool {
+	p := w.p
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.waiting = slices.DeleteFunc(p.waiting, func(o *pipeWrite) bool { return o == w })
+	if w.fits() || !cancelled && !p.closedR {
+		return true
+	}
+	from, to := max(w.end-uint64(n), p.got)-p.got, w.end-p.got
+	p.data = slices.Delete(p.data, int(from), int(to))
+	p.put -= to - from
+	for _, o := range p.waiting {
+		if o.end > w.end {
+			o.end -= to - from
+		}
+	}
+	return false
 }
 
 func (p *pipeBuf) closeEnd(writeEnd bool) {

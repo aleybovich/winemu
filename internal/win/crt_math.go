@@ -186,36 +186,60 @@ func init() {
 	reg(u, "_matherr", retZero)
 	reg(u, "__libm_sse2_sqrt_precise", f1(math.Sqrt))
 
-	// floating point environment
-	reg(u, "_controlfp", func(e *Emu) uint64 { return 0x0009001F })
-	reg(u, "_control87", func(e *Emu) uint64 { return 0x0009001F })
+	// floating point environment: MXCSR (cpu/fpx.go keeps its flags); the x87 control word is
+	// not touched. The CRT's words use one bit per exception for masks
+	// (_EM_*), status (_SW_*) and the fenv exceptions (FE_*, without the
+	// denormal one); fenv_t is the UCRT's { _Fe_ctl, _Fe_stat }: masks in bits
+	// 0..4, the rounding mode in bits 8..9 (FE_DFL_ENV is { 0x3F00003F, 0 }).
+	control := func(e *Emu, val, mask uint32) uint64 {
+		c := e.Cur.CPU
+		mx := c.MXCSR
+		cw := crtControl(mx)
+		if mask &= crtEM | crtRC | crtDN; mask != 0 {
+			cw = cw&^mask | val&mask
+			c.MXCSR = mx&0x3F | mxControl(cw)
+		}
+		return uint64(cw) // no _MCW_PC: x64 has no precision control
+	}
+	status := func(e *Emu) uint32 { return crtBits(e.Cur.CPU.MXCSR & 0x3F) }
+	// _controlfp leaves the denormal mask alone, _control87 does not
+	reg(u, "_controlfp", func(e *Emu) uint64 { return control(e, e.Arg32(0), e.Arg32(1)&^crtDenormal) })
+	reg(u, "_control87", func(e *Emu) uint64 { return control(e, e.Arg32(0), e.Arg32(1)) })
 	reg(u, "_controlfp_s", func(e *Emu) uint64 {
+		cw := control(e, e.Arg32(1), e.Arg32(2)&^crtDenormal)
 		if e.Arg(0) != 0 {
-			e.Mem.W32(e.Arg(0), 0x0009001F)
+			e.Mem.W32(e.Arg(0), uint32(cw))
 		}
 		return 0
 	})
 	reg(u, "__control87_2", func(e *Emu) uint64 {
+		cw := control(e, e.Arg32(0), e.Arg32(1))
 		if e.Arg(2) != 0 {
-			e.Mem.W32(e.Arg(2), 0x0009001F)
+			e.Mem.W32(e.Arg(2), uint32(cw))
 		}
 		if e.Arg(3) != 0 {
-			e.Mem.W32(e.Arg(3), 0x0009001F)
+			e.Mem.W32(e.Arg(3), uint32(cw))
 		}
 		return 1
 	})
-	reg(u, "_clearfp", retZero)
-	reg(u, "_statusfp", retZero)
+	reg(u, "_clearfp", func(e *Emu) uint64 {
+		c := e.Cur.CPU
+		old := status(e)
+		c.MXCSR &^= 0x3F
+		return uint64(old)
+	})
+	reg(u, "_statusfp", func(e *Emu) uint64 { return uint64(status(e)) })
 	reg(u, "_statusfp2", func(e *Emu) uint64 {
-		for i := 0; i < 2; i++ {
-			if e.Arg(i) != 0 {
-				e.Mem.W32(e.Arg(i), 0)
-			}
+		if e.Arg(0) != 0 {
+			e.Mem.W32(e.Arg(0), 0)
+		}
+		if e.Arg(1) != 0 {
+			e.Mem.W32(e.Arg(1), status(e))
 		}
 		return 0
 	})
-	reg(u, "_fpreset", retZero)
-	reg(u, "_set_controlfp", retZero)
+	reg(u, "_fpreset", func(e *Emu) uint64 { e.Cur.CPU.MXCSR = 0x1F80; return 0 })
+	reg(u, "_set_controlfp", func(e *Emu) uint64 { control(e, e.Arg32(0), e.Arg32(1)&^crtDenormal); return 0 })
 	reg(u, "fegetround", func(e *Emu) uint64 {
 		return [4]uint64{0, 0x100, 0x200, 0x300}[(e.Cur.CPU.MXCSR>>13)&3]
 	})
@@ -237,15 +261,126 @@ func init() {
 		c.MXCSR = c.MXCSR&^(3<<13) | rc<<13
 		return 0
 	})
-	reg(u, "fegetenv", func(e *Emu) uint64 { e.Mem.W64(e.Arg(0), uint64(e.Cur.CPU.MXCSR)); return 0 })
-	reg(u, "fesetenv", func(e *Emu) uint64 { return 0 })
-	reg(u, "feholdexcept", func(e *Emu) uint64 { e.Mem.W64(e.Arg(0), uint64(e.Cur.CPU.MXCSR)); return 0 })
-	reg(u, "feupdateenv", retZero)
-	reg(u, "feclearexcept", retZero)
-	reg(u, "fetestexcept", retZero)
-	reg(u, "feraiseexcept", retZero)
-	reg(u, "fegetexceptflag", func(e *Emu) uint64 { e.Mem.W32(e.Arg(0), 0); return 0 })
-	reg(u, "fesetexceptflag", retZero)
+	const feAll = 0x1F
+	getEnv := func(e *Emu, a uint64) {
+		mx := e.Cur.CPU.MXCSR
+		e.Mem.W32(a, crtBits(mx>>7&0x3F)&feAll|(mx>>13&3)<<8|0x3F000000)
+		e.Mem.W32(a+4, crtBits(mx&0x3F)&feAll)
+	}
+	setEnv := func(e *Emu, a uint64) { // DAZ, FTZ and the denormal mask and flag stay
+		c := e.Cur.CPU
+		ctl, stat := e.Mem.R32(a), e.Mem.R32(a+4)
+		c.MXCSR = c.MXCSR&0x8142 | mxBits(ctl&feAll)<<7 | (ctl>>8&3)<<13 | mxBits(stat&feAll)
+	}
+	reg(u, "fegetenv", func(e *Emu) uint64 { getEnv(e, e.Arg(0)); return 0 })
+	reg(u, "fesetenv", func(e *Emu) uint64 { setEnv(e, e.Arg(0)); return 0 })
+	reg(u, "feholdexcept", func(e *Emu) uint64 {
+		c := e.Cur.CPU
+		getEnv(e, e.Arg(0))
+		c.MXCSR = c.MXCSR&^0x3F | 0x1F80
+		return 0
+	})
+	// the exceptions are raised one by one, as the UCRT does with divisions:
+	// the first unmasked one is delivered
+	feraiseexcept := func(e *Emu) uint64 {
+		fl := mxBits(e.Arg32(0) & feAll)
+		for _, f := range []uint32{0x01, 0x04, 0x08, 0x10, 0x20} { // IE, ZE, OE, UE, PE
+			e.Cur.CPU.RaiseFP(fl & f)
+		}
+		return 0
+	}
+	reg(u, "feupdateenv", func(e *Emu) uint64 {
+		c := e.Cur.CPU
+		raised := c.MXCSR & 0x3D
+		setEnv(e, e.Arg(0))
+		if raised&^(c.MXCSR>>7) != 0 { // go on in feraiseexcept, so that a handler may resume there
+			c.R[cpu.RCX] = uint64(crtBits(raised))
+			c.RIP = e.stub(dUcrt, "feraiseexcept", feraiseexcept)
+			panic(contextRestored{})
+		}
+		c.MXCSR |= raised
+		return 0
+	})
+	reg(u, "feclearexcept", func(e *Emu) uint64 {
+		c := e.Cur.CPU
+		c.MXCSR &^= mxBits(e.Arg32(0) & feAll)
+		return 0
+	})
+	reg(u, "fetestexcept", func(e *Emu) uint64 { return uint64(status(e) & e.Arg32(0) & feAll) })
+	reg(u, "feraiseexcept", feraiseexcept)
+	reg(u, "fegetexceptflag", func(e *Emu) uint64 {
+		e.Mem.W32(e.Arg(0), status(e)&e.Arg32(1)&feAll)
+		return 0
+	})
+	reg(u, "fesetexceptflag", func(e *Emu) uint64 {
+		c := e.Cur.CPU
+		m := mxBits(e.Arg32(1) & feAll)
+		c.MXCSR = c.MXCSR&^m | mxBits(e.Mem.R32(e.Arg(0)))&m
+		return 0
+	})
+}
+
+// The CRT's control and status words (float.h).
+const (
+	crtDenormal = 0x00080000 // _EM_DENORMAL, _SW_DENORMAL
+	crtEM       = 0x0008001F // _MCW_EM
+	crtRC       = 0x00000300 // _MCW_RC
+	crtDN       = 0x03000000 // _MCW_DN
+)
+
+// crtFlagBits pairs the MXCSR flag bits IE, DE, ZE, OE, UE, PE (index) with
+// _EM_INVALID, _EM_DENORMAL, _EM_ZERODIVIDE, _EM_OVERFLOW, _EM_UNDERFLOW,
+// _EM_INEXACT (the _SW_* and FE_* values are the same).
+var crtFlagBits = [6]uint32{0x10, crtDenormal, 0x08, 0x04, 0x02, 0x01}
+
+// crtBits converts six MXCSR flag (or, shifted down, mask) bits to the CRT's.
+func crtBits(mx uint32) (w uint32) {
+	for i, b := range crtFlagBits {
+		if mx&(1<<i) != 0 {
+			w |= b
+		}
+	}
+	return
+}
+
+// mxBits is the inverse of crtBits.
+func mxBits(w uint32) (mx uint32) {
+	for i, b := range crtFlagBits {
+		if w&b != 0 {
+			mx |= 1 << i
+		}
+	}
+	return
+}
+
+// crtControl is the CRT control word of the MXCSR value mx: the exception
+// masks, _MCW_RC and _MCW_DN (_DN_FLUSH: FTZ and DAZ,
+// _DN_FLUSH_OPERANDS_SAVE_RESULTS: DAZ, _DN_SAVE_OPERANDS_FLUSH_RESULTS: FTZ).
+func crtControl(mx uint32) uint32 {
+	cw := crtBits(mx>>7&0x3F) | (mx>>13&3)<<8
+	switch mx & 0x8040 {
+	case 0x8040:
+		cw |= 0x01000000
+	case 0x0040:
+		cw |= 0x02000000
+	case 0x8000:
+		cw |= 0x03000000
+	}
+	return cw
+}
+
+// mxControl is the inverse of crtControl: the control bits of MXCSR.
+func mxControl(cw uint32) uint32 {
+	mx := mxBits(cw&crtEM)<<7 | (cw>>8&3)<<13
+	switch cw & crtDN {
+	case 0x01000000:
+		mx |= 0x8040
+	case 0x02000000:
+		mx |= 0x0040
+	case 0x03000000:
+		mx |= 0x8000
+	}
+	return mx
 }
 
 func cfmin(a, b float64) float64 {

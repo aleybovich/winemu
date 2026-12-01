@@ -964,6 +964,9 @@ func init() {
 		x := e.npEndOf(e.Arg(0))
 		if x == nil {
 			if fo := e.fileObj(e.Arg(0)); fo != nil && fo.kind == filePipe {
+				if m := e.Arg(1); m != 0 {
+					fo.pipeNowait.Store(e.Mem.R32(m)&pipeNowait != 0)
+				}
 				return 1 // anonymous pipe: byte mode only
 			}
 			return e.fail(errInvalidHandle)

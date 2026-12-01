@@ -164,8 +164,6 @@ func init() {
 	reg(u, "DispatchMessageW", retZero)
 	reg(u, "PostQuitMessage", retZero)
 	reg(u, "PostThreadMessageW", retTrue)
-	reg(u, "LoadStringW", retZero)
-	reg(u, "LoadStringA", retZero)
 	reg(u, "OpenClipboard", retZero)
 	reg(u, "CloseClipboard", retTrue)
 	reg(u, "GetClipboardData", retZero)
@@ -345,9 +343,6 @@ func init() {
 		return uint64(e.Mem.R32(e.Arg(0) - 4))
 	})
 	// ---- misc small DLLs ----
-	regAW("version.dll", "GetFileVersionInfoSize", func(e *Emu, w bool) uint64 { return e.fail(1813) })
-	regAW("version.dll", "GetFileVersionInfo", func(e *Emu, w bool) uint64 { return e.fail(1813) })
-	regAW("version.dll", "VerQueryValue", func(e *Emu, w bool) uint64 { return 0 })
 	for _, n := range []string{"SymInitialize", "SymInitializeW", "SymCleanup", "SymFromAddr", "SymFromAddrW", "SymGetLineFromAddr64",
 		"SymGetLineFromAddrW64", "SymSetOptions", "SymGetOptions", "SymLoadModuleExW", "SymGetModuleBase64", "SymFunctionTableAccess64",
 		"StackWalk64", "StackWalkEx", "SymGetSearchPathW", "SymSetSearchPathW", "SymAddrIncludeInlineTrace", "SymQueryInlineTrace",
@@ -436,15 +431,19 @@ func init() {
 	reg(n, "LdrGetProcedureAddress", func(e *Emu) uint64 {
 		m := e.moduleAt(e.Arg(0))
 		if m == nil {
+			e.endWaitIf()
 			return 0xC0000135
 		}
 		var addr uint64
-		var ok bool
+		var ok, wait bool
 		if e.Arg(1) != 0 {
 			name := string(e.Mem.ReadBytes(e.Mem.R64(e.Arg(1)+8), int(e.Mem.R16(e.Arg(1)))))
-			addr, ok = e.GetExport(m, name, 0, false)
+			addr, ok, wait = e.procAddress(m, name, 0, false)
 		} else {
-			addr, ok = e.GetExport(m, "", e.Arg32(2), true)
+			addr, ok, wait = e.procAddress(m, "", e.Arg32(2), true)
+		}
+		if wait {
+			return 0
 		}
 		if !ok {
 			e.loadLog("LdrGetProcedureAddress(%s) failed", m.Name)

@@ -242,9 +242,6 @@ func (e *Emu) unmapView(v *mapView) {
 	e.flushView(v, v.addr, v.size)
 	delete(e.views, v.addr)
 	e.Mem.Unmap(v.addr)
-	for _, t := range e.threads {
-		t.CPU.InvalidateCode()
-	}
 	v.mo.unref()
 }
 

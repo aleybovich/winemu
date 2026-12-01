@@ -212,7 +212,7 @@ func (w *ctrlWork) run(e *Emu) (poolAction, uint64, uint64, uint64) {
 		e.ctrlDone()
 		return poolExit, 0, 0, 0
 	case w.handled || w.i < 0:
-		e.exitProcess(statusControlCExit)
+		e.shutdown(statusControlCExit)
 	}
 	return poolCall, hs[w.i], uint64(w.ev), 0
 }
@@ -564,7 +564,7 @@ func init() {
 			return 0
 		}
 		e.crt.flushAll()
-		e.exitProcess(3)
+		e.shutdown(3)
 		return 0
 	})
 }

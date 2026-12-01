@@ -63,7 +63,14 @@ type File struct {
 
 var le = binary.LittleEndian
 
-func Parse(data []byte) (*File, error) {
+// Parse parses the headers of an x64 image.
+func Parse(data []byte) (*File, error) { return parse(data, false) }
+
+// ParseAny parses the headers of an image of any machine, 32-bit ones and
+// .NET assemblies included.
+func ParseAny(data []byte) (*File, error) { return parse(data, true) }
+
+func parse(data []byte, anyMachine bool) (*File, error) {
 	if len(data) < 0x40 || data[0] != 'M' || data[1] != 'Z' {
 		return nil, errors.New("not an MZ executable")
 	}
@@ -82,24 +89,33 @@ func Parse(data []byte) (*File, error) {
 		return nil, errTruncated
 	}
 	oh = oh[:optSize]
-	if f.Machine != MachineAMD64 {
+	if f.Machine != MachineAMD64 && !anyMachine {
 		return nil, machineError(f.Machine, oh)
 	}
-	if optSize < 112 || le.Uint16(oh) != 0x20B {
+	dirs := 112
+	if anyMachine && optSize >= 96 && le.Uint16(oh) == 0x10B {
+		dirs = 96
+	} else if optSize < 112 || le.Uint16(oh) != 0x20B {
 		return nil, errors.New("not a PE32+ image")
 	}
 	f.Entry = le.Uint32(oh[16:])
-	f.ImageBase = le.Uint64(oh[24:])
+	if dirs == 96 {
+		f.ImageBase = uint64(le.Uint32(oh[28:]))
+	} else {
+		f.ImageBase = le.Uint64(oh[24:])
+	}
 	f.SizeOfImage = le.Uint32(oh[56:])
 	f.SizeOfHeaders = le.Uint32(oh[60:])
 	f.Subsystem = le.Uint16(oh[68:])
 	f.DllChars = le.Uint16(oh[70:])
-	f.StackReserve = le.Uint64(oh[72:])
-	f.StackCommit = le.Uint64(oh[80:])
-	ndirs := int(le.Uint32(oh[108:]))
-	ndirs = max(0, min(ndirs, 16, (optSize-112)/8))
+	if dirs == 112 {
+		f.StackReserve = le.Uint64(oh[72:])
+		f.StackCommit = le.Uint64(oh[80:])
+	}
+	ndirs := int(le.Uint32(oh[dirs-4:]))
+	ndirs = max(0, min(ndirs, 16, (optSize-dirs)/8))
 	for i := 0; i < ndirs; i++ {
-		f.Dirs[i] = DataDir{le.Uint32(oh[112+8*i:]), le.Uint32(oh[116+8*i:])}
+		f.Dirs[i] = DataDir{le.Uint32(oh[dirs+8*i:]), le.Uint32(oh[dirs+4+8*i:])}
 	}
 	sh := data[off+24+optSize:]
 	for i := 0; i < nsec; i++ {
@@ -121,7 +137,7 @@ func Parse(data []byte) (*File, error) {
 			Chars:          le.Uint32(s[36:]),
 		})
 	}
-	if isARM64EC(f, data) {
+	if !anyMachine && isARM64EC(f, data) {
 		return nil, errors.New("ARM64EC Windows executables are not supported; only x64 programs")
 	}
 	return f, nil
@@ -170,3 +186,13 @@ func isARM64EC(f *File, data []byte) bool {
 }
 
 func (f *File) IsDLL() bool { return f.Characteristics&CharDLL != 0 }
+
+// FileOffset returns where the file has the data at rva.
+func (f *File) FileOffset(rva uint32) (uint32, bool) {
+	for _, s := range f.Sections {
+		if rva >= s.VirtualAddress && rva-s.VirtualAddress < s.RawSize {
+			return s.RawOffset + (rva - s.VirtualAddress), true
+		}
+	}
+	return rva, rva < f.SizeOfHeaders
+}

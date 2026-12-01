@@ -52,10 +52,13 @@ var cases = []testCase{
 	{name: "cpp", exe: "t_cpp.exe"},
 	{name: "win32", exe: "t_win.exe"},
 	{name: "dll", exe: "usedll.exe"},
+	{name: "unload", exe: "dll_unload.exe"},
 	{name: "input", exe: "t_input.exe", stdin: "Ada Lovelace\n36 1.65\nline one\nline two\nlast line no newline"},
 	{name: "process", exe: "parent.exe", inBin: true},
 	{name: "go", exe: "gohello.exe"},
+	{name: "mmx", exe: "mmx.exe"},
 	{name: "bench", exe: "t_bench.exe"},
+	{name: "fpenv", exe: "fp_env.exe"},
 }
 
 func TestPrograms(t *testing.T) {

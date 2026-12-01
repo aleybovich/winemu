@@ -114,7 +114,7 @@ func (e *Emu) fileWrite(fo *fileObj, p []byte) (int, error) {
 	case fo.nul:
 		return len(p), nil
 	case fo.pipe != nil:
-		if !fo.pipe.write(p) {
+		if _, ok := fo.pipe.write(p, false); !ok {
 			return 0, io.ErrClosedPipe
 		}
 		return len(p), nil

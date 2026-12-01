@@ -1,6 +1,51 @@
 # Changelog
 
-## v0.3.0 (unreleased)
+## v0.3.1
+
+### Fixed
+
+- A DLL whose `DllMain` returns FALSE (or a DLL it needs) stays not loaded: it gets its detach call, what the load brought in is unloaded, and the next `LoadLibrary` starts again instead of succeeding.
+- `LoadLibraryEx` with `DONT_RESOLVE_DLL_REFERENCES`, `LOAD_LIBRARY_AS_DATAFILE` or `LOAD_LIBRARY_AS_IMAGE_RESOURCE` no longer loads or needs the DLL's imports; data files are mappings of their own, not modules.
+- `FreeLibrary`, `FreeLibraryAndExitThread`, `FreeLibraryWhenCallbackReturns` and `LdrUnloadDll` count references and unload DLLs (detach calls, TLS, memory); `GetModuleHandleEx` takes references, `GET_MODULE_HANDLE_EX_FLAG_PIN` pins. DLLs are detached in the reverse order of their initialisation, at process exit too.
+- The DLL an export is forwarded to is initialised when `GetProcAddress` loads it. A thread that loads or unloads a DLL, starts or ends waits while another one is doing so.
+- `ExitProcess`, `_exit`, a program that returns without the C runtime, an unhandled Ctrl+C and the like detach the DLLs (`DLL_PROCESS_DETACH` with `lpReserved`), as `exit` did; meanwhile the other threads stand still.
+- An exception that leaves a `DllMain` makes the load fail with its code (`ERROR_NOACCESS` for an access violation) and is ignored in the other calls, instead of ending the process.
+- `lpReserved` of `DLL_PROCESS_ATTACH` is not NULL for the DLLs loaded with the program. `DLL_THREAD_ATTACH` comes in the order of initialisation, `DLL_THREAD_DETACH` in the reverse; threads winemu uses for overlapped operations and idle timers are not announced.
+- `LOAD_LIBRARY_AS_DATAFILE` maps the file as it is (resources are found there too), and like `LOAD_LIBRARY_AS_IMAGE_RESOURCE` accepts 32-bit, ARM and .NET images.
+- SSE floating-point arithmetic honours MXCSR: the rounding control, denormals-are-zero and flush-to-zero apply to every arithmetic instruction and conversion (they were always rounded to nearest), in every engine.
+- The MXCSR status flags (invalid, denormal, divide by zero, overflow, underflow, inexact) are set with x86's rules from the first instruction of a thread and are visible to `STMXCSR`, `FXSAVE`, thread and exception contexts and the CRT. `_controlfp`, `_control87`, `_controlfp_s`, `_clearfp`, `_statusfp`, `_fpreset` and the `fe*` functions work on them (they were stubs).
+- A floating-point exception the guest unmasks is raised as `STATUS_FLOAT_DIVIDE_BY_ZERO`, `STATUS_FLOAT_INVALID_OPERATION`, `STATUS_FLOAT_OVERFLOW`, `STATUS_FLOAT_UNDERFLOW`, `STATUS_FLOAT_INEXACT_RESULT` or `STATUS_FLOAT_DENORMAL_OPERAND` at the instruction, which has no effect.
+- `LDMXCSR`, `FXRSTOR` and `XRSTOR` with reserved MXCSR bits raise an access violation as the processor's #GP does; contexts are loaded without them. `feraiseexcept` and `feupdateenv` deliver unmasked exceptions, and `_controlfp` reports no precision control bits (x64 has none).
+- `DPPS` adds its products pairwise as the processor does; a tiny `RCPPS`/`RCPSS` result is a zero.
+- Resources: `FindResource(Ex)`, `LoadResource`, `LockResource`, `SizeofResource`, `LoadString`, `FormatMessage` with `FORMAT_MESSAGE_FROM_HMODULE` (message tables), `GetFileVersionInfo(Ex)`, `GetFileVersionInfoSize(Ex)` and `VerQueryValue` work, for modules and data files, with the language order and the errors of Windows; they were stubs. Resource names are compared as Windows does it (argument in upper case, stored name as it is).
+- The process ends with the exit code of the thread that ends last, and detaches its DLLs then. The TLS callbacks of the program get `DLL_PROCESS_DETACH`. `TerminateThread` of the own thread makes no detach calls.
+- At process exit `GetExitCodeThread` has the exit code of the other threads, their mutexes are abandoned, and a detach call that needs a critical section, SRW lock or one-time initialisation one of them has ends the process (with its exit code), as on Windows.
+- A failed `LoadLibrary` in an import cycle no longer leaves a DLL loaded with `DONT_RESOLVE_DLL_REFERENCES` marked as resolved.
+- A vectored handler, unhandled-exception filter or stack pointer at an address without memory ends the process (`STATUS_STACK_OVERFLOW` or the exception's code) instead of raising exceptions forever.
+- `IsBadReadPtr`, `IsBadWritePtr` and `IsBadCodePtr` check the whole range; `IsBadStringPtr` and `IsBadHugeReadPtr`/`WritePtr` are new.
+- MMX: all instructions on MMX registers (MMX, SSE, SSE2, SSSE3) are executed; CPUID advertised MMX but they raised an illegal-instruction exception. `LOCK` before an SSE or MMX instruction is an illegal instruction.
+- Thread and exception contexts hold the x87 and MMX registers (`FltSave`), and setting or continuing one restores them. `FNSAVE`/`FRSTOR`/`FNSTENV`/`FLDENV` keep the tag word, `FRSTOR` the status word, 80-bit forms the payload of NaNs.
+- The scheduler asks every thread once per round; some were asked twice and others not, which also gave wrong time slices.
+- A program whose entry point returns without calling `exit` ends only its first thread; the process goes on while there are others, as on Windows.
+- `LoadLibraryEx` of an empty file as a data file fails with `ERROR_FILE_INVALID`, `FreeLibrary` of a bad data-file handle with `ERROR_BAD_EXE_FORMAT`.
+- `WriteFile` to an anonymous pipe waits until the rest of its data fits into the pipe (`CreatePipe`'s size, 4096 by default), can be cancelled, and fails with `ERROR_BROKEN_PIPE` when the reader goes away.
+- Toolhelp lists only the thread that ends the process while it ends.
+- Vectored continue handlers (`AddVectoredContinueHandler`) are called after an exception handler continued the execution; they were never called. They are also called for an exception nothing handles on a stack that is not the thread's: Go programs report such an exception with a trace and end with code 2, as on Windows.
+- Thread stacks have a guard: the lowest pages of the stack of the main thread, of created threads and of fibers are not committed, so endless recursion no longer writes into the memory below. It raises `STATUS_STACK_OVERFLOW`, which vectored and `__try`/`__except` handlers can catch with the guarantee of `SetThreadStackGuarantee` (at least 8 KiB) to run on; `_resetstkoflw` (new) arms the guard again, a second overflow without it or an unhandled one ends the process with 0xC00000FD, and an exception raised with the stack nearly full becomes the stack overflow. TEB `StackLimit`/`DeallocationStack`, `VirtualQuery` and `GetCurrentThreadStackLimits` agree. `CreateThread`/`_beginthreadex` honour `STACK_SIZE_PARAM_IS_A_RESERVATION`, `CreateFiberEx` its reserve size, and size 0 means the image's `SizeOfStackReserve` (it was 1 MiB). Stacks are committed whole (docs/engine.md "Thread stacks").
+- An exception handler more than 4096 frames up the stack (8192 for the unwind) was not found; the limit is now far above what a stack holds.
+- `FXSAVE`, `XSAVE`, `FNSAVE` and `FNSTENV` whose image ends in an inaccessible page store nothing and fault at that page (they stored the part before it, and `FXSAVE` did not fault when only the unused end of its 512 bytes was inaccessible).
+- `VirtualFree(MEM_DECOMMIT)` of a mapped view fails with `ERROR_INVALID_PARAMETER` instead of zeroing the view.
+- Every decommit and unmap invalidates the instruction fetch caches of the process's threads (`HeapDestroy` and `DeleteFiber` did not).
+- Reserved but uncommitted memory faults per 4 KiB page: an access to an uncommitted page next to a committed, used page of the same 64 KiB (after `VirtualAlloc(MEM_COMMIT)` of part of a reservation, or `VirtualFree(MEM_DECOMMIT)`) was performed without an access violation, and bytes written there showed up when the page was committed. It now faults with the exact address and read/write kind in every engine (loads, stores, instruction fetch, string instructions, accesses across a page end, API copies), a handler that commits the page and continues works, a decommit takes effect at once for every thread and for another process's `VirtualFreeEx`, and committed pages start as zeros. Page protection (`VirtualProtect`) is still not enforced.
+- JIT: the probe for partly committed chunks is one copy per executor that the lookups call, not code in every block: a short Go program's translation cost is back below what it was before that probe (host instructions 1032 M → 963 M, 971 M before the probe; code 7.3 → 6.2 MB). A decommit inside a fully committed 64 KiB chunk evicts that chunk from the threads' lookup caches instead of emptying them.
+- An exception takes about 1.5 KB of the stack it is raised on; the 8 KB it took were more than a goroutine's stack has, so Go programs that recover from a nil dereference had other memory overwritten.
+- `GetThreadContext`, `SetThreadContext` and `NtContinue` fill and change only what `ContextFlags` names; `NtGetContextThread` and `NtSetContextThread` are new. A waiting thread that is sent elsewhere is out of its wait.
+- A thread-pool, timer or wait callback that calls `system`, `_pclose`, `TransactNamedPipe` or `CallNamedPipe` no longer stops winemu.
+- `InitOnceExecuteOnce` no longer hangs when the thread it waited for failed; a callback and the code after `InitOnceBeginInitialize` no longer see the wait of the call before as theirs.
+- C runtime writes (`_write`, `fwrite`, `printf`, ...) to a full anonymous pipe wait, as `WriteFile` does; a write of the thread that ends the process does not.
+- Broken resources, version information and images with headers or sections outside them make the API fail; some raised an access violation or made `VerQueryValueA` write behind its buffer.
+
+## v0.3.0
 
 ### Added
 

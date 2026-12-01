@@ -4,10 +4,14 @@ import (
 	"math"
 )
 
-// FPU is a simplified x87 unit that computes in float64.
+// FPU is a simplified x87 unit that computes in float64. The MMX registers
+// are the significands of its registers (mmx.go): bit i of MM says that the
+// bits of Regs[i] are the whole significand, of a register whose sign and
+// exponent bits are all ones.
 type FPU struct {
 	Regs  [8]float64
 	Valid [8]bool
+	MM    uint8
 	Top   int
 	CW    uint16
 	SW    uint16
@@ -24,19 +28,51 @@ func (f *FPU) reset() {
 	*f = FPU{CW: 0x027F}
 }
 
-func (f *FPU) st(i int) float64       { return f.Regs[(f.Top+i)&7] }
-func (f *FPU) setSt(i int, v float64) { f.Regs[(f.Top+i)&7] = v; f.Valid[(f.Top+i)&7] = true }
+func (f *FPU) st(i int) float64 {
+	k := (f.Top + i) & 7
+	if f.MM&(1<<k) != 0 {
+		return f80to64(f.reg80(k))
+	}
+	return f.Regs[k]
+}
+func (f *FPU) set(k int, v float64) {
+	f.Regs[k] = v
+	f.Valid[k] = true
+	f.MM &^= 1 << k
+}
+func (f *FPU) setSt(i int, v float64) { f.set((f.Top+i)&7, v) }
 func (f *FPU) push(v float64) {
 	f.Top = (f.Top - 1) & 7
-	f.Regs[f.Top] = v
-	f.Valid[f.Top] = true
+	f.set(f.Top, v)
 }
 func (f *FPU) pop() float64 {
-	v := f.Regs[f.Top]
+	v := f.st(0)
 	f.Valid[f.Top] = false
 	f.Top = (f.Top + 1) & 7
 	return v
 }
+
+// reg80 and setReg80 move physical register k to and from its 80-bit form
+// (setReg80 leaves the tag alone).
+func (f *FPU) reg80(k int) (b [10]byte) {
+	if f.MM&(1<<k) == 0 {
+		return f64to80(f.Regs[k])
+	}
+	le.PutUint64(b[:], math.Float64bits(f.Regs[k]))
+	le.PutUint16(b[8:], 0xFFFF)
+	return
+}
+
+func (f *FPU) setReg80(k int, b [10]byte) {
+	if le.Uint16(b[8:]) == 0xFFFF {
+		f.Regs[k] = math.Float64frombits(le.Uint64(b[:]))
+		f.MM |= 1 << k
+		return
+	}
+	f.Regs[k] = f80to64(b)
+	f.MM &^= 1 << k
+}
+
 func (f *FPU) status() uint16 { return f.SW&^(7<<11) | uint16(f.Top)<<11 }
 func (f *FPU) abridgedTag() uint8 {
 	var t uint8
@@ -46,6 +82,44 @@ func (f *FPU) abridgedTag() uint8 {
 		}
 	}
 	return t
+}
+
+// tagWord is the full x87 tag word: 0 valid, 1 zero, 2 special, 3 empty.
+func (f *FPU) tagWord() (t uint16) {
+	for k := range 8 {
+		b := f.reg80(k)
+		m, e := le.Uint64(b[:]), le.Uint16(b[8:])&0x7FFF
+		switch {
+		case !f.Valid[k]:
+			t |= 3 << (2 * k)
+		case e == 0 && m == 0:
+			t |= 1 << (2 * k)
+		case e == 0 || e == 0x7FFF || m>>63 == 0:
+			t |= 2 << (2 * k)
+		}
+	}
+	return
+}
+
+// storeEnv and loadEnv are the part of FNSTENV/FNSAVE and FLDENV/FRSTOR that
+// concerns the environment.
+func (c *CPU) storeEnv() {
+	c.Mem.ProbeWrite(c.ea, 28) // all or nothing
+	c.Mem.Fill(c.ea, 0, 28)
+	c.mc.W16(c.Mem, c.ea, c.FPU.CW)
+	c.mc.W16(c.Mem, c.ea+4, c.FPU.status())
+	c.mc.W16(c.Mem, c.ea+8, c.FPU.tagWord())
+}
+
+func (c *CPU) loadEnv() {
+	f := &c.FPU
+	f.CW = c.mc.R16(c.Mem, c.ea)
+	f.SW = c.mc.R16(c.Mem, c.ea+4)
+	f.Top = int(f.SW>>11) & 7
+	tags := c.mc.R16(c.Mem, c.ea+8)
+	for k := range 8 {
+		f.Valid[k] = tags>>(2*k)&3 != 3
+	}
 }
 
 func (f *FPU) round(v float64) float64 {
@@ -119,7 +193,7 @@ func f80to64(b [10]byte) float64 {
 		if m<<1 == 0 {
 			v = math.Inf(1)
 		} else {
-			v = math.NaN()
+			v = math.Float64frombits(0x7FF8<<48 | m<<1>>12)
 		}
 	default:
 		v = math.Ldexp(float64(m), e-16383-63)
@@ -201,17 +275,11 @@ func (c *CPU) x87(op uint8) {
 					f.pop()
 				}
 			case 4: // FLDENV
-				f.CW = c.mc.R16(c.Mem, c.ea)
-				sw := c.mc.R16(c.Mem, c.ea+4)
-				f.Top = int(sw>>11) & 7
-				f.SW = sw
+				c.loadEnv()
 			case 5:
 				f.CW = c.mc.R16(c.Mem, c.ea)
 			case 6: // FNSTENV
-				c.Mem.Fill(c.ea, 0, 28)
-				c.mc.W16(c.Mem, c.ea, f.CW)
-				c.mc.W16(c.Mem, c.ea+4, f.status())
-				c.mc.W16(c.Mem, c.ea+8, 0xFFFF)
+				c.storeEnv()
 			case 7:
 				c.mc.W16(c.Mem, c.ea, f.CW)
 			default:
@@ -230,10 +298,12 @@ func (c *CPU) x87(op uint8) {
 			case 5:
 				var b [10]byte
 				c.Mem.Read(c.ea, b[:])
-				f.push(f80to64(b))
+				f.push(0)
+				f.setReg80(f.Top, b)
 			case 7:
-				b := f64to80(f.pop())
+				b := f.reg80(f.Top)
 				c.Mem.Write(c.ea, b[:])
+				f.pop()
 			default:
 				c.ud()
 			}
@@ -249,20 +319,17 @@ func (c *CPU) x87(op uint8) {
 					f.pop()
 				}
 			case 4: // FRSTOR
-				f.CW = c.mc.R16(c.Mem, c.ea)
-				sw := c.mc.R16(c.Mem, c.ea+4)
-				f.Top = int(sw>>11) & 7
+				c.loadEnv()
 				for k := 0; k < 8; k++ {
 					var b [10]byte
 					c.Mem.Read(c.ea+28+uint64(10*k), b[:])
-					f.setSt(k, f80to64(b))
+					f.setReg80((f.Top+k)&7, b)
 				}
 			case 6: // FNSAVE
-				c.Mem.Fill(c.ea, 0, 28)
-				c.mc.W16(c.Mem, c.ea, f.CW)
-				c.mc.W16(c.Mem, c.ea+4, f.status())
+				c.Mem.ProbeWrite(c.ea, 108) // all or nothing, and before the reset
+				c.storeEnv()
 				for k := 0; k < 8; k++ {
-					b := f64to80(f.st(k))
+					b := f.reg80((f.Top + k) & 7)
 					c.Mem.Write(c.ea+28+uint64(10*k), b[:])
 				}
 				f.reset()

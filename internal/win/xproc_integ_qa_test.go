@@ -107,7 +107,9 @@ func TestThreadDetachKeepsProcessExit(t *testing.T) {
 	h.write(code, prog)
 	cbs := h.alloc(16)
 	h.w64(cbs, code)
-	h.E.modules = append(h.E.modules, &Module{Name: "detach_test.dll", Native: true, initDone: true, tlsCallback: cbs})
+	m := &Module{Name: "detach_test.dll", Native: true, initDone: true, tlsCallback: cbs}
+	h.E.modules = append(h.E.modules, m)
+	h.E.ldr.initOrder = append(h.E.ldr.initOrder, m)
 
 	th := h.call(dK32, "CreateThread", 0, 0, exitThread, 3, 0, 0)
 	if th == 0 {

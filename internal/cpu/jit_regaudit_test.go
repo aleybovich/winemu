@@ -207,6 +207,7 @@ type auditInfo struct {
 const (
 	wMovX19X0  = 0xaa0003f3 // MOV X19, X0
 	wBRX16     = 0xd61f0200 // BR X16
+	wBRX11     = 0xd61f0160 // BR X11: the call of the executor's paged probe (emitWay)
 	wRET       = 0xd65f03c0
 	wAnchor    = 0x8b0a0110 // ADD X16, X8, X10
 	indProbeLn = 8          // instructions of the indirect probe (emitIndProbe)
@@ -254,6 +255,10 @@ func auditBlock(words []uint32, in auditInfo, st *auditStats) (bad []string) {
 			rets++
 			if i < nwb || !equalWords(words[i-nwb:i], in.wb) {
 				fail(i, "RET not preceded by the write-back of the pinned registers")
+			}
+		case w == wBRX11: // the call of the paged probe, which returns into its translation
+			if inProbe {
+				fail(i, "BR X11 inside the indirect probe")
 			}
 		case w&0xfffffc1f == 0xd61f0000: // BR
 			if !inProbe || i != probeHi-1 || w != wBRX16 {

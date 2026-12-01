@@ -359,9 +359,11 @@ func TestTplFileOldFormat(t *testing.T) {
 		}
 	}
 	patch("version 1", func(img []byte, _ uint64) { binary.LittleEndian.PutUint32(img[8:], 1) })
+	patch("version 2", func(img []byte, _ uint64) { binary.LittleEndian.PutUint32(img[8:], 2) }) // the same layout, older template code
+	patch("version 3", func(img []byte, _ uint64) { binary.LittleEndian.PutUint32(img[8:], 3) }) // the same layout, the paged probe inside the templates
 	patch("age", func(img []byte, at uint64) { binary.LittleEndian.PutUint32(img[at+5*tplIdxSize+16:], tplMaxAge) })
 	patch("reserved", func(img []byte, at uint64) { img[at+5*tplIdxSize+20] = 1 })
-	if tplFileVersion != 2 {
+	if tplFileVersion != 4 {
 		t.Fatal("a changed format needs a new version and a new test here")
 	}
 }

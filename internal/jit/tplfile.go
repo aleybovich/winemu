@@ -102,7 +102,7 @@ import (
 
 const (
 	tplFileMagic   = "WEMUJTPL"
-	tplFileVersion = 2 // 2: ages in the index
+	tplFileVersion = 4 // 2: ages in the index; 3: the same layout, templates with the paged-table probe; 4: the probe is the executor's (translate.go emitWay)
 	tplHdrSize     = 80
 	tplRecHdrSize  = 32
 	tplIdxSize     = 24

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -130,7 +129,8 @@ func (e *Emu) setupProcess(exeHost string, args []string, stack uint64) (*Thread
 	if err := e.initPEB(); err != nil {
 		return nil, err
 	}
-	main, err := e.newThread(0, 0, stack)
+	e.stackDefault = stack
+	main, err := e.newThreadStack(0, 0, stack)
 	if err != nil {
 		return nil, err
 	}
@@ -229,8 +229,11 @@ func (e *Emu) processInit() {
 	t := e.Cur
 	e.allocThreadTLS(t)
 	// initialise DLLs in dependency order
-	mods := append([]*Module{}, e.modules...)
-	sort.SliceStable(mods, func(i, j int) bool { return mods[i].loadOrder < mods[j].loadOrder })
+	for m := range e.usedModules() {
+		m.static = true
+	}
+	e.ldrHold()
+	defer e.ldrLeave(t)
 	if err := e.initModule(e.exe); err != nil {
 		e.logf("%v", err)
 		e.exitProcess(0xC0000142)

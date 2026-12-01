@@ -1,0 +1,35 @@
+  plug attach
+  plug detach
+  plug atexit
+failing load: 0 error 1114, not loaded
+  plug attach
+  plug detach
+  plug atexit
+failing load: 0 error 1114, not loaded
+  plug attach
+load 0: same 1, add 201000, tcount 200005, free 1, loaded
+  plug detach
+  plug atexit
+free 1
+not loaded, free again 0 error 126
+  plug attach
+load 1: same 1, add 201000, tcount 200005, free 1, loaded
+  plug detach
+  plug atexit
+free 1
+not loaded, free again 0 error 126
+  plug attach
+load 2: same 1, add 201000, tcount 200005, free 1, loaded
+  plug detach
+  plug atexit
+free 1
+not loaded, free again 0 error 126
+  plug attach
+  plug detach
+  plug atexit
+thread 15, not loaded
+data file 1, not loaded, free 1
+  plug attach
+end, loaded
+  plug detach at exit
+  plug atexit

@@ -645,26 +645,44 @@ func (c *CPU) stringOp(op uint8) {
 	if c.ad32 {
 		cnt &= 0xFFFFFFFF
 	}
-	// fast paths
+	// fast paths: the whole count at once, or the elements before the first
+	// inaccessible byte; the loop below then faults at the exact element,
+	// with RSI, RDI and RCX as on x86
 	if !back && (op == 0xA4 || op == 0xA5) && cnt > 0 {
 		n := cnt * uint64(s)
 		src, dst := c.R[RSI]+srcBase, c.R[RDI]
 		if dst <= src || dst >= src+n {
-			c.Mem.Move(dst, src, n)
-			c.R[RSI] += n
-			c.R[RDI] += n
-			c.R[RCX] = 0
-			return
+			k := n
+			if a := min(c.Mem.AccessibleLen(src, n), c.Mem.AccessibleLen(dst, n)); a < n {
+				k = a - a%uint64(s)
+			}
+			c.Mem.Move(dst, src, k)
+			c.R[RSI] += k
+			c.R[RDI] += k
+			if k == n {
+				c.R[RCX] = 0
+				return
+			}
+			cnt -= k / uint64(s)
+			c.R[RCX] = cnt
 		}
 	}
 	if !back && (op == 0xAA || op == 0xAB) && cnt > 0 {
 		n := cnt * uint64(s)
 		v := c.R[RAX]
 		if s == 1 || v&sizeMask[s] == 0 || allSameBytes(v, s) {
-			c.Mem.Fill(c.R[RDI], byte(v), n)
-			c.R[RDI] += n
-			c.R[RCX] = 0
-			return
+			k := n
+			if a := c.Mem.AccessibleLen(c.R[RDI], n); a < n {
+				k = a - a%uint64(s)
+			}
+			c.Mem.Fill(c.R[RDI], byte(v), k)
+			c.R[RDI] += k
+			if k == n {
+				c.R[RCX] = 0
+				return
+			}
+			cnt -= k / uint64(s)
+			c.R[RCX] = cnt
 		}
 	}
 	for cnt != 0 {

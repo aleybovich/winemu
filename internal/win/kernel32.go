@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -183,6 +184,22 @@ func (e *Emu) truncStr(wide bool, buf uint64, n uint32, s string) uint64 {
 	return e.truncStrA(buf, n, s)
 }
 
+// isBadString reports a string of up to n characters (with a NUL, or cut
+// there) that does not lie in accessible memory.
+func (e *Emu) isBadString(p, n uint64, wide bool) bool {
+	unit := 1 + b2u(wide)
+	for ; n > 0; n-- {
+		if e.Mem.AccessibleLen(p, unit) != unit {
+			return true
+		}
+		if wide && e.Mem.R16(p) == 0 || !wide && e.Mem.R8(p) == 0 {
+			return false
+		}
+		p += unit
+	}
+	return false
+}
+
 func ret(v uint64) Fn     { return func(*Emu) uint64 { return v } }
 func retTrue(*Emu) uint64 { return 1 }
 func retZero(*Emu) uint64 { return 0 }
@@ -191,22 +208,22 @@ func init() {
 	k := dK32
 	// ---- process / environment ----
 	reg(k, "ExitProcess", func(e *Emu) uint64 {
-		e.exitProcess(e.Arg32(0))
+		e.shutdown(e.Arg32(0))
 		return 0
 	})
 	reg(k+","+dNt, "RtlExitUserProcess", func(e *Emu) uint64 {
-		e.exitProcess(e.Arg32(0))
+		e.shutdown(e.Arg32(0))
 		return 0
 	})
-	reg(k, "FatalExit", func(e *Emu) uint64 { e.exitProcess(e.Arg32(0)); return 0 })
+	reg(k, "FatalExit", func(e *Emu) uint64 { e.shutdown(e.Arg32(0)); return 0 })
 	reg(k, "FatalAppExitA", func(e *Emu) uint64 {
 		e.logf("FatalAppExit: %s", e.CStr(e.Arg(1)))
-		e.exitProcess(255)
+		e.shutdown(255)
 		return 0
 	})
 	reg(k, "FatalAppExitW", func(e *Emu) uint64 {
 		e.logf("FatalAppExit: %s", e.WStr(e.Arg(1)))
-		e.exitProcess(255)
+		e.shutdown(255)
 		return 0
 	})
 	reg(k, "GetCurrentProcess", ret(pseudoProcess))
@@ -322,9 +339,17 @@ func init() {
 		return e.fail(errModNotFound)
 	})
 	regAW(k, "GetModuleHandleEx", func(e *Emu, w bool) uint64 {
+		const pin, unchanged, fromAddress = 1, 2, 4
 		flags, out := e.Arg32(0), e.Arg(2)
+		if out == 0 {
+			return e.fail(errInvalidParameter)
+		}
+		e.Mem.W64(out, 0)
+		if flags&^uint32(pin|unchanged|fromAddress) != 0 || flags&(pin|unchanged) == pin|unchanged {
+			return e.fail(errInvalidParameter)
+		}
 		var m *Module
-		if flags&4 != 0 { // FROM_ADDRESS
+		if flags&fromAddress != 0 {
 			m = e.moduleAt(e.Arg(1))
 		} else if e.Arg(1) == 0 {
 			m = e.exe
@@ -332,14 +357,15 @@ func init() {
 			m = e.loadedModule(e.strArg(1, w))
 		}
 		if m == nil {
-			if out != 0 {
-				e.Mem.W64(out, 0)
-			}
 			return e.fail(errModNotFound)
 		}
-		if out != 0 {
-			e.Mem.W64(out, m.Base)
+		switch {
+		case flags&pin != 0:
+			m.pinned = true
+		case flags&unchanged == 0:
+			m.refs++
 		}
+		e.Mem.W64(out, m.Base)
 		return 1
 	})
 	regAW(k, "GetModuleFileName", func(e *Emu, w bool) uint64 {
@@ -364,8 +390,6 @@ func init() {
 		}
 		return e.loadLibraryEx(e.strArg(0, w), flags)
 	})
-	reg(k, "FreeLibrary", retTrue)
-	reg(k, "FreeLibraryAndExitThread", func(e *Emu) uint64 { e.exitThread(e.Arg32(1)); return 0 })
 	reg(k, "DisableThreadLibraryCalls", func(e *Emu) uint64 {
 		if m := e.moduleAt(e.Arg(0)); m != nil {
 			m.noThreadCB = true
@@ -382,15 +406,20 @@ func init() {
 			}
 		}
 		if m == nil {
+			e.endWaitIf()
 			return e.fail(errModNotFound)
 		}
 		n := e.Arg(1)
 		var a uint64
 		var ok bool
+		var wait bool
 		if n>>16 == 0 {
-			a, ok = e.GetExport(m, "", uint32(n), true)
+			a, ok, wait = e.procAddress(m, "", uint32(n), true)
 		} else {
-			a, ok = e.GetExport(m, e.CStr(n), 0, false)
+			a, ok, wait = e.procAddress(m, e.CStr(n), 0, false)
+		}
+		if wait {
+			return 0
 		}
 		if !ok {
 			name := fmt.Sprintf("#%d", n)
@@ -402,13 +431,6 @@ func init() {
 		}
 		return a
 	})
-	reg(k, "FindResourceA", func(e *Emu) uint64 { return e.fail(1813) })
-	reg(k, "FindResourceW", func(e *Emu) uint64 { return e.findResource(e.Arg(0), e.Arg(1), e.Arg(2), true) })
-	reg(k, "FindResourceExW", func(e *Emu) uint64 { return e.findResource(e.Arg(0), e.Arg(2), e.Arg(1), true) })
-	reg(k, "LoadResource", func(e *Emu) uint64 { return e.Arg(1) })
-	reg(k, "LockResource", func(e *Emu) uint64 { return e.Mem.R64(e.Arg(0)) })
-	reg(k, "SizeofResource", func(e *Emu) uint64 { return uint64(e.Mem.R32(e.Arg(1) + 8)) })
-	reg(k, "FreeResource", retTrue)
 
 	// ---- system information ----
 	sysinfo := func(e *Emu) uint64 {
@@ -728,9 +750,11 @@ func init() {
 		e.Mem.W64(e.Arg(2), 64<<20)
 		return 1
 	})
-	reg(k, "IsBadReadPtr", func(e *Emu) uint64 { return b2u(!e.Mem.Valid(e.Arg(0))) })
-	reg(k, "IsBadWritePtr", func(e *Emu) uint64 { return b2u(!e.Mem.Valid(e.Arg(0))) })
-	reg(k, "IsBadCodePtr", func(e *Emu) uint64 { return b2u(!e.Mem.Valid(e.Arg(0))) })
+	for _, n := range []string{"IsBadReadPtr", "IsBadWritePtr", "IsBadHugeReadPtr", "IsBadHugeWritePtr"} {
+		reg(k, n, func(e *Emu) uint64 { return b2u(e.Mem.AccessibleLen(e.Arg(0), e.Arg(1)) != e.Arg(1)) })
+	}
+	reg(k, "IsBadCodePtr", func(e *Emu) uint64 { return b2u(e.Mem.AccessibleLen(e.Arg(0), 1) != 1) })
+	regAW(k, "IsBadStringPtr", func(e *Emu, w bool) uint64 { return b2u(e.isBadString(e.Arg(0), e.Arg(1), w)) })
 
 	// heap
 	reg(k, "GetProcessHeap", func(e *Emu) uint64 { return e.heap.processHeap })
@@ -990,44 +1014,104 @@ const (
 	loadLibrarySearchSystem32 = 0x800
 )
 
+const errDLLInitFailed = 1114
+
 func (e *Emu) loadLibrary(name string) uint64 { return e.loadLibraryEx(name, 0) }
 
 // loadLibraryEx implements LoadLibraryEx: a data-file / image-resource load
-// of a module not yet loaded as an image returns the mapping tagged in the
-// low bits (1 data file, 2 image resource) without running its entry point,
-// as does DONT_RESOLVE_DLL_REFERENCES (untagged); a later ordinary load
-// initialises it. The search order is in dllsearch.go.
+// of a module not yet loaded as an image returns a mapping of its own that is
+// no module (of any machine), tagged in the low bits (1 data file, as it is in
+// the file; 2 image resource, laid out as an image);
+// DONT_RESOLVE_DLL_REFERENCES loads the module without its imports and
+// without running its entry point, which a later ordinary load makes up for.
+// The search order is in dllsearch.go, reference counts in unload.go.
 func (e *Emu) loadLibraryEx(name string, flags uint32) uint64 {
 	if name == "" {
 		return e.fail(errInvalidParameter)
 	}
 	dirs, code := e.dllDirs(name, flags)
 	if code != 0 {
+		e.endWaitIf()
 		return e.fail(code)
 	}
-	prev := e.dll.cur
-	e.dll.cur = dirs // also for the imports of the DLL
-	m, err := e.loadDLL(name, dirs)
-	e.dll.cur = prev
+	if !e.ldrEnter() {
+		return 0
+	}
+	defer e.ldrLeave(e.Cur)
+	mode := loadFull
+	switch {
+	case flags&loadLibraryAsImageRes != 0:
+		mode = loadImageRes
+	case flags&(loadLibraryAsDatafile|loadLibraryAsDatafileExcl) != 0:
+		mode = loadData
+	case flags&dontResolveDllReferences != 0:
+		mode = loadNoResolve
+	}
+	m, err := e.loadLibraryFile(name, dirs, mode)
 	if err != nil {
+		e.unloadUnused()
 		e.warnOnce("ll"+name, "LoadLibrary(%s): %v", name, err)
 		e.loadLog("LoadLibrary(%s) failed: %v", name, err)
 		return e.fail(dllErrCode(err))
 	}
-	if m.Native && !m.initDone {
-		switch {
-		case flags&loadLibraryAsImageRes != 0:
-			return m.Base | 2
-		case flags&(loadLibraryAsDatafile|loadLibraryAsDatafileExcl) != 0:
+	if slices.Contains(e.ldr.data, m) {
+		if m.flat {
 			return m.Base | 1
-		case flags&dontResolveDllReferences != 0:
-			return m.Base
 		}
-		if err := e.initModule(m); err != nil {
-			return e.fail(1114)
+		return m.Base | 2
+	}
+	m.refs++
+	if mode == loadFull {
+		if err := e.initLoaded(m); err != nil {
+			e.unloadUnused()
+			e.loadLog("LoadLibrary(%s) failed: %v", name, err)
+			return e.fail(dllErrCode(err))
 		}
 	}
 	return m.Base
+}
+
+func (e *Emu) loadLibraryFile(name string, dirs []string, mode loadMode) (*Module, error) {
+	prev := e.dll.cur
+	e.dll.cur = dirs // also for the imports of the DLL
+	defer func() { e.dll.cur = prev }()
+	return e.loadDLL(name, dirs, mode)
+}
+
+// initLoaded initialises m; unless that succeeds, the reference taken by the
+// load is gone.
+func (e *Emu) initLoaded(m *Module) error {
+	done := false
+	defer func() {
+		if !done {
+			m.refs--
+		}
+	}()
+	err := e.initModule(m)
+	done = err == nil
+	return err
+}
+
+// procAddress is GetExport for GetProcAddress: the DLL a forwarder leads to
+// is initialised. wait: the API call has to wait and is executed again.
+func (e *Emu) procAddress(m *Module, name string, ord uint32, byOrd bool) (a uint64, ok, wait bool) {
+	if !byOrd && m.forward[name] == "" || byOrd && m.ordFwd[ord] == "" {
+		e.endWaitIf()
+		a, ok = e.GetExport(m, name, ord, byOrd)
+		return a, ok, false
+	}
+	if !e.ldrEnter() {
+		return 0, false, true
+	}
+	defer e.ldrLeave(e.Cur)
+	a, ok = e.GetExport(m, name, ord, byOrd)
+	if ok && m.fwdNew && (m.initDone || m.attaching) {
+		ok = e.initDeps(m) == nil
+	}
+	if !ok {
+		e.unloadUnused()
+	}
+	return a, ok, false
 }
 
 // callAPI invokes another registered API implementation directly.
@@ -1115,14 +1199,11 @@ func (e *Emu) virtualFree(addr, size uint64, typ uint32) uint64 {
 	if err := vmFree(e.Mem, addr, size, typ); err != 0 {
 		return e.fail(err)
 	}
-	for _, t := range e.threads {
-		t.CPU.InvalidateCode()
-	}
 	return 1
 }
 
-// vmFree is VirtualFree on the address space m; the caller invalidates the
-// code caches of m's threads.
+// vmFree is VirtualFree on the address space m (whose mem.Memory.OnRelease
+// invalidates the fetch caches of its threads).
 func vmFree(m *mem.Memory, addr, size uint64, typ uint32) uint32 {
 	r := m.FindRegion(addr)
 	if r == nil {
@@ -1145,11 +1226,10 @@ func vmFree(m *mem.Memory, addr, size uint64, typ uint32) uint32 {
 		if end > r.Base+r.Size || end < start {
 			return 487
 		}
-		if r.Section != nil {
-			m.Zero(start, end-start)
-		} else {
-			m.SetCommitted(r, start, end-start, false)
+		if r.Section != nil { // a view is unmapped, not decommitted (STATUS_UNABLE_TO_DELETE_SECTION)
+			return errInvalidParameter
 		}
+		m.SetCommitted(r, start, end-start, false)
 	default:
 		return errInvalidParameter
 	}
@@ -1209,13 +1289,6 @@ func vmQuery(m *mem.Memory, addr uint64) memInfo {
 		state: state, prot: prot, typ: r.Kind}
 }
 
-// ---------------------------------------------------------------------------
-// resources (minimal: version info etc. are rarely needed by console apps)
-
-func (e *Emu) findResource(hmod, name, typ uint64, wide bool) uint64 {
-	return e.fail(1813) // ERROR_RESOURCE_TYPE_NOT_FOUND
-}
-
 // NTSTATUS codes stored in OVERLAPPED.Internal / IO_STATUS_BLOCK.
 const (
 	statusBufferOverflow    = 0x80000005
@@ -1246,6 +1319,7 @@ const (
 var ntStatusWin32 = map[uint32]uint32{
 	0:                       0,
 	0x102:                   258, // STATUS_TIMEOUT -> WAIT_TIMEOUT
+	0xC0000005:              998, // ERROR_NOACCESS
 	0xC0000008:              errInvalidHandle,
 	0xC000000D:              errInvalidParameter,
 	0xC0000011:              errHandleEOF,
@@ -1256,6 +1330,8 @@ var ntStatusWin32 = map[uint32]uint32{
 	0xC000003A:              errPathNotFound,
 	0xC000000F:              errFileNotFound,
 	0xC0000010:              1, // ERROR_INVALID_FUNCTION
+	0xC000001D:              0xC000001D,
+	0xC0000094:              534, // ERROR_ARITHMETIC_OVERFLOW
 	0xC0000033:              errInvalidName,
 	0xC0000043:              errSharing,
 	0xC0000054:              errLockViolation,
@@ -1292,6 +1368,9 @@ var ntStatusWin32 = map[uint32]uint32{
 func ntToWin(st uint32) uint32 {
 	if code, ok := ntStatusWin32[st]; ok {
 		return code
+	}
+	if st&0x20000000 != 0 { // not one of the system's
+		return st
 	}
 	return 317 // ERROR_MR_MID_NOT_FOUND
 }

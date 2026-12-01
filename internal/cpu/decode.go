@@ -96,6 +96,7 @@ func (c *CPU) step() {
 	c.rep = 0
 	c.segB = 0
 	c.ad32 = false
+	c.lock = false
 	var op uint8
 prefix:
 	for {
@@ -107,8 +108,9 @@ prefix:
 			c.ad32 = true
 		case 0xF2, 0xF3:
 			c.rep = op
-		case 0xF0, 0x2E, 0x36, 0x3E, 0x26:
-			// lock / ignored segment overrides
+		case 0xF0:
+			c.lock = true
+		case 0x2E, 0x36, 0x3E, 0x26: // ignored segment overrides
 		case 0x64:
 			c.segB = c.FSBase
 		case 0x65:
@@ -152,7 +154,7 @@ func (c *CPU) stepShared() {
 	c.rep = 0
 	c.segB = 0
 	c.ad32 = false
-	locked := false
+	c.lock = false
 	var op uint8
 prefix:
 	for {
@@ -165,7 +167,7 @@ prefix:
 		case 0xF2, 0xF3:
 			c.rep = op
 		case 0xF0:
-			locked = true
+			c.lock = true
 		case 0x2E, 0x36, 0x3E, 0x26:
 		case 0x64:
 			c.segB = c.FSBase
@@ -187,7 +189,7 @@ prefix:
 	default:
 		c.osz = 4
 	}
-	if locked || op == 0x86 || op == 0x87 {
+	if c.lock || op == 0x86 || op == 0x87 {
 		c.execLocked(op)
 		return
 	}

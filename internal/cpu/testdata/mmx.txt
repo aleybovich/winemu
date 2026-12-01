@@ -1,0 +1,586 @@
+0f 60 c1: 6a2c815b
+0f 60 43 03: 62b8dc6d
+45 0f 60 eb: 2b34cbe2
+0f 60 c0: cff4fcef
+0f 61 c1: b9679e2b
+0f 61 43 03: a14fd2cc
+45 0f 61 eb: b8b79586
+0f 61 c0: e2ba9a4b
+0f 62 c1: c9d0f6b1
+0f 62 43 03: 2af6415c
+45 0f 62 eb: 66d2a715
+0f 62 c0: 03efebfc
+0f 63 c1: 78df73be
+0f 63 43 03: 51c0e6db
+45 0f 63 eb: 2770ac41
+0f 63 c0: 787c25d6
+0f 64 c1: a3f524e4
+0f 64 43 03: 873bf8e6
+45 0f 64 eb: 5b988566
+0f 64 c0: a53ee439
+0f 65 c1: 87c19f42
+0f 65 43 03: 8867a1ee
+45 0f 65 eb: a69e8839
+0f 65 c0: 9ba34d3f
+0f 66 c1: caaaa0f9
+0f 66 43 03: 2d2ce46e
+45 0f 66 eb: 357d3083
+0f 66 c0: f36f7d5a
+0f 67 c1: f94e5360
+0f 67 43 03: c3b7eea1
+45 0f 67 eb: ae12f933
+0f 67 c0: bf579ee3
+0f 68 c1: 0e6ef3c5
+0f 68 43 03: 04f9d574
+45 0f 68 eb: b247ed00
+0f 68 c0: aeb52e11
+0f 69 c1: f7a71d1c
+0f 69 43 03: 21867ced
+45 0f 69 eb: 19c94fd9
+0f 69 c0: fd2d0652
+0f 6a c1: f19b4269
+0f 6a 43 03: bf677852
+45 0f 6a eb: c5cd1979
+0f 6a c0: 12ae7738
+0f 6b c1: 4f1f126a
+0f 6b 43 03: e88f9bbd
+45 0f 6b eb: 36e3f166
+0f 6b c0: 1425d173
+0f 6f c1: e097cf34
+0f 6f 43 03: c39f77b0
+45 0f 6f eb: 3884107a
+0f 6f c0: 869889a8
+0f 74 c1: d2ea0029
+0f 74 43 03: 6d823c19
+45 0f 74 eb: 65aa41bc
+0f 74 c0: cd33cf89
+0f 75 c1: e33f878a
+0f 75 43 03: 8e526701
+45 0f 75 eb: a0d4ebd6
+0f 75 c0: 44c9c25d
+0f 76 c1: f894cf65
+0f 76 43 03: cd4318ec
+45 0f 76 eb: 3e7db003
+0f 76 c0: 99027ba6
+0f d1 c1: 83b40c06
+0f d1 43 03: 415d94d9
+45 0f d1 eb: a39619aa
+0f d1 c0: c775f2db
+0f d2 c1: 96531a82
+0f d2 43 03: 1aee7e6a
+45 0f d2 eb: cad1ce9b
+0f d2 c0: 8f03717b
+0f d3 c1: bca60076
+0f d3 43 03: f49c91e4
+45 0f d3 eb: 0049ded3
+0f d3 c0: 689275c1
+0f d4 c1: a2503eb8
+0f d4 43 03: c3df990a
+45 0f d4 eb: 806c4822
+0f d4 c0: 05b90b1f
+0f d5 c1: d3a14b8d
+0f d5 43 03: c5838a9e
+45 0f d5 eb: f71e4df8
+0f d5 c0: 44555685
+0f d8 c1: aca2ef58
+0f d8 43 03: d9a31c9a
+45 0f d8 eb: 5f9ed374
+0f d8 c0: 8c3ae0ad
+0f d9 c1: a08a9112
+0f d9 43 03: ca53cca0
+45 0f d9 eb: d7b8acfd
+0f d9 c0: 13c5465f
+0f da c1: 075855eb
+0f da 43 03: 0a69a774
+45 0f da eb: 10f958bf
+0f da c0: 22dca1b4
+0f db c1: a6a7ea38
+0f db 43 03: 9b4c7726
+45 0f db eb: af397a7e
+0f db c0: ba891429
+0f dc c1: 2092c28b
+0f dc 43 03: bb78b746
+45 0f dc eb: c40c8a38
+0f dc c0: ac7c957d
+0f dd c1: e05a1ecb
+0f dd 43 03: 95de311f
+45 0f dd eb: 5b6b0b3b
+0f dd c0: 80784de9
+0f de c1: 811d6445
+0f de 43 03: 79d86180
+45 0f de eb: 0801abe3
+0f de c0: 1024d88d
+0f df c1: 28845afe
+0f df 43 03: dbcc43f2
+45 0f df eb: 34d31149
+0f df c0: f506c29a
+0f e0 c1: 51cba99d
+0f e0 43 03: 87a0ab05
+45 0f e0 eb: 9fed4184
+0f e0 c0: 309573ff
+0f e1 c1: e7747820
+0f e1 43 03: e13cfc97
+45 0f e1 eb: 1c37384f
+0f e1 c0: b71347ed
+0f e2 c1: 81cf23c3
+0f e2 43 03: f1aa587a
+45 0f e2 eb: 144bdad6
+0f e2 c0: 9a545710
+0f e3 c1: 8848c36d
+0f e3 43 03: 804d6b05
+45 0f e3 eb: 38e4ec5c
+0f e3 c0: f7c96a5d
+0f e4 c1: 298c25de
+0f e4 43 03: 67793250
+45 0f e4 eb: f9d6e543
+0f e4 c0: 041c6522
+0f e5 c1: 65ff72ff
+0f e5 43 03: 1977e645
+45 0f e5 eb: a913108b
+0f e5 c0: 6a12b8ad
+0f e8 c1: 6d0849c6
+0f e8 43 03: 175aba43
+45 0f e8 eb: f6a8e980
+0f e8 c0: 0c139a49
+0f e9 c1: 3d8b4afe
+0f e9 43 03: 5d98a2d4
+45 0f e9 eb: 08e787f5
+0f e9 c0: ba244a05
+0f ea c1: f0294e8d
+0f ea 43 03: f7de6373
+45 0f ea eb: 0c0ec44b
+0f ea c0: 01dea770
+0f eb c1: 0748d59f
+0f eb 43 03: 5b5533ff
+45 0f eb eb: 12c27086
+0f eb c0: 4b6f094f
+0f ec c1: 20a50bc1
+0f ec 43 03: aec9dc07
+45 0f ec eb: 73993659
+0f ec c0: 5936f43d
+0f ed c1: 3076b78c
+0f ed 43 03: d88f550d
+45 0f ed eb: e0161cfe
+0f ed c0: bd7030a9
+0f ee c1: e01c33e9
+0f ee 43 03: cb5d8dd9
+45 0f ee eb: e28f386f
+0f ee c0: f2224ea8
+0f ef c1: 16c0f2e3
+0f ef 43 03: e1325df2
+45 0f ef eb: 28076a86
+0f ef c0: de783c18
+0f f1 c1: fdca0eeb
+0f f1 43 03: 631b32e9
+45 0f f1 eb: 00e5c217
+0f f1 c0: ee6caba0
+0f f2 c1: 81acacd9
+0f f2 43 03: 67464481
+45 0f f2 eb: 97baee69
+0f f2 c0: f2c2bc62
+0f f3 c1: 83106f3f
+0f f3 43 03: 2e713a1b
+45 0f f3 eb: 6af8ce12
+0f f3 c0: 562d3889
+0f f4 c1: 0ae8e3f4
+0f f4 43 03: 7340da3c
+45 0f f4 eb: 1eee5176
+0f f4 c0: 04e40240
+0f f5 c1: 0f983db4
+0f f5 43 03: 802b864f
+45 0f f5 eb: 885028f5
+0f f5 c0: 1f9adf2d
+0f f6 c1: 285abbe3
+0f f6 43 03: dba48d3e
+45 0f f6 eb: f0a6802c
+0f f6 c0: 2b944447
+0f f8 c1: 9b66f89d
+0f f8 43 03: 4a034501
+45 0f f8 eb: b1612db4
+0f f8 c0: 99897b80
+0f f9 c1: 1b8a8f34
+0f f9 43 03: 159cb87a
+45 0f f9 eb: 87867ebd
+0f f9 c0: 99a2c1ef
+0f fa c1: bf7aa2cd
+0f fa 43 03: 0b3c9dd2
+45 0f fa eb: 348719a2
+0f fa c0: 0d27febb
+0f fb c1: 68e39dcd
+0f fb 43 03: aac64427
+45 0f fb eb: d1988897
+0f fb c0: 9586be0f
+0f fc c1: 3fdca409
+0f fc 43 03: 0581b1a4
+45 0f fc eb: 61dcdf1f
+0f fc c0: 0dac58c5
+0f fd c1: 071ff6cb
+0f fd 43 03: 33d33606
+45 0f fd eb: 848f6214
+0f fd c0: fb497798
+0f fe c1: 3629740e
+0f fe 43 03: 06b84ed0
+45 0f fe eb: 5da042f1
+0f fe c0: 1b6e7926
+0f 38 00 c1: c8ddbcbe
+0f 38 00 43 03: 2b18de92
+45 0f 38 00 eb: d7000ebb
+0f 38 00 c0: c581e0fe
+0f 38 01 c1: a17a3516
+0f 38 01 43 03: 6d692fa9
+45 0f 38 01 eb: 02a78ed4
+0f 38 01 c0: 093d814f
+0f 38 02 c1: e35ceacb
+0f 38 02 43 03: ac23cb3a
+45 0f 38 02 eb: 4129ef95
+0f 38 02 c0: b2f54981
+0f 38 03 c1: 4005e1d5
+0f 38 03 43 03: 23282586
+45 0f 38 03 eb: 5fdef188
+0f 38 03 c0: 7e0b20bb
+0f 38 04 c1: 4621cb69
+0f 38 04 43 03: d3c2a869
+45 0f 38 04 eb: 3b4b08a6
+0f 38 04 c0: 7275fc5c
+0f 38 05 c1: 65992f28
+0f 38 05 43 03: c3fab6ed
+45 0f 38 05 eb: 7bc06708
+0f 38 05 c0: cdfcf56d
+0f 38 06 c1: 946f5668
+0f 38 06 43 03: a0f64ffe
+45 0f 38 06 eb: 0322496a
+0f 38 06 c0: 854ed3d4
+0f 38 07 c1: bf3e2d89
+0f 38 07 43 03: 8f22b69f
+45 0f 38 07 eb: 9d96879b
+0f 38 07 c0: adfd89fb
+0f 38 08 c1: 3deced98
+0f 38 08 43 03: 0d061fe7
+45 0f 38 08 eb: c1ce705e
+0f 38 08 c0: 8698b0b1
+0f 38 09 c1: 58a3a1f3
+0f 38 09 43 03: 841827ad
+45 0f 38 09 eb: 0f687cbf
+0f 38 09 c0: b26fd98f
+0f 38 0a c1: f8c7929b
+0f 38 0a 43 03: 8b4a656a
+45 0f 38 0a eb: 0b88bbdb
+0f 38 0a c0: 4b20ffa2
+0f 38 0b c1: 291342b7
+0f 38 0b 43 03: fbe223f0
+45 0f 38 0b eb: c4e75c9e
+0f 38 0b c0: 7aebc459
+0f 38 1c c1: cf97823a
+0f 38 1c 43 03: be7084bf
+45 0f 38 1c eb: fc769411
+0f 38 1c c0: 81f1003a
+0f 38 1d c1: 3b480942
+0f 38 1d 43 03: efeada5f
+45 0f 38 1d eb: 65080fbb
+0f 38 1d c0: 781e3089
+0f 38 1e c1: 7484bb65
+0f 38 1e 43 03: 295188fd
+45 0f 38 1e eb: 472fbf69
+0f 38 1e c0: 12d16f8d
+0f 70 c1 00: bb22298b
+0f 70 03 00: 3966e0b8
+0f 3a 0f c1 00: 9bcbe9d1
+45 0f 3a 0f eb 00: 627763b0
+0f 3a 0f 43 01 00: 7aae59bf
+0f 71 d1 00: 7def409c
+0f 71 e1 00: 1cebe0a0
+0f 71 f1 00: 2bdc3566
+0f 72 d1 00: 25e89d22
+0f 72 e1 00: 23082290
+0f 72 f1 00: b84f1612
+0f 73 d1 00: 06eb4326
+41 0f 73 f1 00: 19be533b
+0f c4 c1 00: 175dba0e
+48 0f c4 e9 00: 5964dc54
+0f c4 43 05 00: 10521628
+0f c5 c1 00: c0a0e95e
+48 0f c5 cb 00: a2cb1a69
+0f 70 c1 01: dd8e25bf
+0f 70 03 01: 0b0dd874
+0f 3a 0f c1 01: dd3bb316
+45 0f 3a 0f eb 01: 67a6f253
+0f 3a 0f 43 01 01: 7ec7b2e1
+0f 71 d1 01: 2140cc79
+0f 71 e1 01: 1f76cbe0
+0f 71 f1 01: c2dd7e7b
+0f 72 d1 01: 0e30e906
+0f 72 e1 01: 03dd55ca
+0f 72 f1 01: bd95b03d
+0f 73 d1 01: 33debd50
+41 0f 73 f1 01: e953ba69
+0f c4 c1 01: 0306e478
+48 0f c4 e9 01: 65adf53a
+0f c4 43 05 01: 1458e8ec
+0f c5 c1 01: e143b040
+48 0f c5 cb 01: 471c8a67
+0f 70 c1 07: cd51ca83
+0f 70 03 07: 8a6aca45
+0f 3a 0f c1 07: e961ede7
+45 0f 3a 0f eb 07: b9b4c919
+0f 3a 0f 43 01 07: 4eec89f5
+0f 71 d1 07: 57b96f94
+0f 71 e1 07: 0f7bbcd8
+0f 71 f1 07: 8fc802f6
+0f 72 d1 07: ec6e2ef8
+0f 72 e1 07: a4f5fafd
+0f 72 f1 07: e51b95f8
+0f 73 d1 07: 545441fe
+41 0f 73 f1 07: ffceaa1b
+0f c4 c1 07: e8579684
+48 0f c4 e9 07: 7c8049e3
+0f c4 43 05 07: dd2e0b03
+0f c5 c1 07: ae3643e8
+48 0f c5 cb 07: 4638b245
+0f 70 c1 08: 6ff9f543
+0f 70 03 08: 80e60ea0
+0f 3a 0f c1 08: 5ba1b4fd
+45 0f 3a 0f eb 08: a454ac31
+0f 3a 0f 43 01 08: fa28ce14
+0f 71 d1 08: 59196cd4
+0f 71 e1 08: 1c007a29
+0f 71 f1 08: a66f3e56
+0f 72 d1 08: 9f4d23ce
+0f 72 e1 08: 76365c91
+0f 72 f1 08: 1abcd940
+0f 73 d1 08: 211378f2
+41 0f 73 f1 08: c37e2c9a
+0f c4 c1 08: 7965a8ba
+48 0f c4 e9 08: add4e368
+0f c4 43 05 08: c1e3a60d
+0f c5 c1 08: 8c6b1937
+48 0f c5 cb 08: 378d12e3
+0f 70 c1 09: 0c0251c6
+0f 70 03 09: 2ac7bd78
+0f 3a 0f c1 09: 455a1e6f
+45 0f 3a 0f eb 09: d9455a3c
+0f 3a 0f 43 01 09: 1d4d4eb9
+0f 71 d1 09: b2488294
+0f 71 e1 09: 363bba62
+0f 71 f1 09: 7ce22bd2
+0f 72 d1 09: 7ef44604
+0f 72 e1 09: a2f654d2
+0f 72 f1 09: 70ed4743
+0f 73 d1 09: 3673d11a
+41 0f 73 f1 09: c8613791
+0f c4 c1 09: 54eb5fc0
+48 0f c4 e9 09: 6c0f8880
+0f c4 43 05 09: 1d1d68f7
+0f c5 c1 09: c68535a5
+48 0f c5 cb 09: b09a3b68
+0f 70 c1 0f: 619ef07c
+0f 70 03 0f: 02055136
+0f 3a 0f c1 0f: aff6200c
+45 0f 3a 0f eb 0f: ef449379
+0f 3a 0f 43 01 0f: 5a6f16a6
+0f 71 d1 0f: 3b553219
+0f 71 e1 0f: c648a85f
+0f 71 f1 0f: 39fedcfd
+0f 72 d1 0f: 3c42d99d
+0f 72 e1 0f: 443a585c
+0f 72 f1 0f: 27937663
+0f 73 d1 0f: c72150fc
+41 0f 73 f1 0f: 78449813
+0f c4 c1 0f: 47abb7e0
+48 0f c4 e9 0f: 31e71cb8
+0f c4 43 05 0f: 92bbb2d2
+0f c5 c1 0f: 4bd1d822
+48 0f c5 cb 0f: dc7dbab9
+0f 70 c1 10: 20eca235
+0f 70 03 10: ddf7e6bd
+0f 3a 0f c1 10: 9f340d2f
+45 0f 3a 0f eb 10: 67051f05
+0f 3a 0f 43 01 10: 547aba58
+0f 71 d1 10: 8aad0477
+0f 71 e1 10: 02736dac
+0f 71 f1 10: bbd14cf6
+0f 72 d1 10: 70c3c3b7
+0f 72 e1 10: 4fcc155f
+0f 72 f1 10: 8497c1b9
+0f 73 d1 10: b2420948
+41 0f 73 f1 10: 355b765d
+0f c4 c1 10: 95395e35
+48 0f c4 e9 10: 48616a65
+0f c4 43 05 10: bc103d96
+0f c5 c1 10: 75552c9b
+48 0f c5 cb 10: c2c1f491
+0f 70 c1 1b: 9c475fc0
+0f 70 03 1b: f4995685
+0f 3a 0f c1 1b: ce0d4c4f
+45 0f 3a 0f eb 1b: 65602ac9
+0f 3a 0f 43 01 1b: 815582b3
+0f 71 d1 1b: 20963880
+0f 71 e1 1b: f3e08ebf
+0f 71 f1 1b: d188612b
+0f 72 d1 1b: b364ac3f
+0f 72 e1 1b: 5bda8367
+0f 72 f1 1b: 0fddd0c8
+0f 73 d1 1b: 9b6ada04
+41 0f 73 f1 1b: 22dd35b3
+0f c4 c1 1b: 57d87241
+48 0f c4 e9 1b: 092eaff5
+0f c4 43 05 1b: b6b822c0
+0f c5 c1 1b: 497b61ce
+48 0f c5 cb 1b: 0486ab98
+0f 70 c1 1f: 688070dd
+0f 70 03 1f: 27f658b7
+0f 3a 0f c1 1f: c283647e
+45 0f 3a 0f eb 1f: 13edd5d2
+0f 3a 0f 43 01 1f: e1745a84
+0f 71 d1 1f: 97237057
+0f 71 e1 1f: 0339a713
+0f 71 f1 1f: ca8760c3
+0f 72 d1 1f: f5fca24b
+0f 72 e1 1f: f1877cea
+0f 72 f1 1f: 4c3e43b6
+0f 73 d1 1f: 335d298e
+41 0f 73 f1 1f: f136510c
+0f c4 c1 1f: 2a85ebe1
+48 0f c4 e9 1f: a729121c
+0f c4 43 05 1f: f5a32809
+0f c5 c1 1f: 23462eca
+48 0f c5 cb 1f: 7e661594
+0f 70 c1 20: 1e6d90ca
+0f 70 03 20: f962b91e
+0f 3a 0f c1 20: e6832c96
+45 0f 3a 0f eb 20: bf050ddd
+0f 3a 0f 43 01 20: 87fd46ec
+0f 71 d1 20: 7bf629e6
+0f 71 e1 20: 0c6b195f
+0f 71 f1 20: 2ced7aa8
+0f 72 d1 20: f580dc0a
+0f 72 e1 20: c2cb4615
+0f 72 f1 20: 77de0182
+0f 73 d1 20: dd35a5c7
+41 0f 73 f1 20: bdae9b71
+0f c4 c1 20: b9806392
+48 0f c4 e9 20: e09cc75a
+0f c4 43 05 20: 9e5a7441
+0f c5 c1 20: b2ed03b1
+48 0f c5 cb 20: d0a5261e
+0f 70 c1 3f: 7635efd1
+0f 70 03 3f: 11594406
+0f 3a 0f c1 3f: 56d93b04
+45 0f 3a 0f eb 3f: 4370e178
+0f 3a 0f 43 01 3f: f70aab7f
+0f 71 d1 3f: 9fb7bce3
+0f 71 e1 3f: c09d0077
+0f 71 f1 3f: 4286c79a
+0f 72 d1 3f: 78415b87
+0f 72 e1 3f: 952e5f6b
+0f 72 f1 3f: dd971ea2
+0f 73 d1 3f: 990d92b7
+41 0f 73 f1 3f: 9e9d217f
+0f c4 c1 3f: 04d17f89
+48 0f c4 e9 3f: c010946e
+0f c4 43 05 3f: 47c31eb0
+0f c5 c1 3f: 81bcfabb
+48 0f c5 cb 3f: 59507e36
+0f 70 c1 40: cdac2bd9
+0f 70 03 40: f347c341
+0f 3a 0f c1 40: 505fd4f9
+45 0f 3a 0f eb 40: 22782817
+0f 3a 0f 43 01 40: a5b051ad
+0f 71 d1 40: 8321bee4
+0f 71 e1 40: 779787f4
+0f 71 f1 40: 3a68eb33
+0f 72 d1 40: eacb5a61
+0f 72 e1 40: 5b5561b6
+0f 72 f1 40: 610aae60
+0f 73 d1 40: 69450bb0
+41 0f 73 f1 40: d9bcf94e
+0f c4 c1 40: 6d5fe388
+48 0f c4 e9 40: 43dc155f
+0f c4 43 05 40: c3982bcc
+0f c5 c1 40: b11ea933
+48 0f c5 cb 40: 9ab7a8fa
+0f 70 c1 93: 990cf2c6
+0f 70 03 93: 3b453afe
+0f 3a 0f c1 93: 186af4dd
+45 0f 3a 0f eb 93: 0ed52e89
+0f 3a 0f 43 01 93: 53c2d199
+0f 71 d1 93: 18500891
+0f 71 e1 93: 9259c0a0
+0f 71 f1 93: 2a000550
+0f 72 d1 93: 5acee4ba
+0f 72 e1 93: fbf7285a
+0f 72 f1 93: cd830629
+0f 73 d1 93: 6a73948e
+41 0f 73 f1 93: 242055be
+0f c4 c1 93: 303cc7c9
+48 0f c4 e9 93: 74a4a660
+0f c4 43 05 93: 0b923908
+0f c5 c1 93: 383c2c05
+48 0f c5 cb 93: 0a1dac15
+0f 70 c1 e4: e4c79316
+0f 70 03 e4: 528db82a
+0f 3a 0f c1 e4: e8c4490c
+45 0f 3a 0f eb e4: 0cff34ac
+0f 3a 0f 43 01 e4: 9af57c76
+0f 71 d1 e4: 3936993e
+0f 71 e1 e4: 8bc94435
+0f 71 f1 e4: db55d4a6
+0f 72 d1 e4: 4e476ce1
+0f 72 e1 e4: 58ea6c57
+0f 72 f1 e4: 69c9a520
+0f 73 d1 e4: b6ec642c
+41 0f 73 f1 e4: 438e58a9
+0f c4 c1 e4: 2ec6ee48
+48 0f c4 e9 e4: de0a40b2
+0f c4 43 05 e4: 196a33af
+0f c5 c1 e4: 4b1a9257
+48 0f c5 cb e4: 83a11ee4
+0f 70 c1 ff: 4e15d382
+0f 70 03 ff: e98a9f50
+0f 3a 0f c1 ff: e1bc5286
+45 0f 3a 0f eb ff: 8428c9c1
+0f 3a 0f 43 01 ff: 19c3aa69
+0f 71 d1 ff: 39cf08bb
+0f 71 e1 ff: cc39ad9d
+0f 71 f1 ff: b74a37b5
+0f 72 d1 ff: 58ded002
+0f 72 e1 ff: 2a985db5
+0f 72 f1 ff: cc430b02
+0f 73 d1 ff: 812f856f
+41 0f 73 f1 ff: 46be4097
+0f c4 c1 ff: 6f693d87
+48 0f c4 e9 ff: ca5c7844
+0f c4 43 05 ff: 852906fb
+0f c5 c1 ff: fada07fd
+48 0f c5 cb ff: 1ccadf66
+0f 6e c1: aedef9b6
+48 0f 6e c1: 13c52364
+0f 6e 03: c8bef388
+48 0f 6e 43 01: 19a1b7af
+45 0f 6e e9: f0aa18e3
+0f 7e c1: 1a01dad0
+48 0f 7e c1: 3793993b
+0f 7e 03: 628c1ca1
+48 0f 7e 43 01: 461f298d
+0f 7f c1: e829e2c2
+0f 7f 43 01: ff9756ff
+45 0f 7f eb: 6777d3b5
+0f e7 03: 41035e3b
+0f d7 c1: 57cf41c9
+48 0f d7 cb: e4030d4c
+0f f7 c1: e198e502
+0f f7 eb: affd377f
+f3 0f d6 c1: f10b5a4c
+f2 0f d6 c1: 4c31a078
+0f 2a c1: c7ed3831
+0f 2a 43 02: a4fe4756
+66 0f 2a c1: aec288d3
+66 0f 2a 43 02: 35ab1f4c
+0f 2c c1: cd13808f
+0f 2c 43 08: 9537f371
+0f 2d c1: 0714d173
+0f 2d 43 08: 500f466f
+66 0f 2c c1: 69dd7c6c
+66 0f 2c 43 10: 01a4e840
+66 0f 2d c1: 5748c162
+66 0f 2d 43 10: ad24cc0d
+0f 77: 0d90b073

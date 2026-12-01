@@ -38,9 +38,13 @@ func (m *Memory) Release() {
 	m.regions, m.hint = nil, 0x100000
 	m.last.Store(nil)
 	m.shared = nil
+	for _, p := range m.paged {
+		p.r, p.w = 0, 0
+	}
+	m.paged = nil
 	m.shLast.Store(nil)
 	m.watch = nil
-	m.Code, m.OnCodeWrite, m.CodeWritten = nil, nil, false
+	m.Code, m.OnCodeWrite, m.CodeWritten, m.OnRelease = nil, nil, false, nil
 	m.chunks.Store(0)
 	m.l2s.Store(0)
 	m.newGen()

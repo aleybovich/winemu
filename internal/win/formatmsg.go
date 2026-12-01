@@ -5,8 +5,7 @@ package win
 // %%), FORMAT_MESSAGE_IGNORE_INSERTS, ALLOCATE_BUFFER (LocalFree-able) and
 // line widths (regular line breaks become CRLF with width 0, spaces with any
 // other width; widths other than MAX_WIDTH_MASK do no wrapping). Message
-// tables in modules (FROM_HMODULE) are not supported: a module-only lookup
-// fails with ERROR_MR_MID_NOT_FOUND.
+// tables of modules (FROM_HMODULE) are read by findMessage (resource.go).
 
 import (
 	"unicode/utf16"
@@ -107,6 +106,15 @@ func (e *Emu) expandMessage(text string, flags uint32, args uint64, wide bool) (
 	return string(out), true
 }
 
+// systemMessage is a text of the system's message table, or an error.
+func systemMessage(id uint32) (string, uint32) {
+	s, ok := winMessages[id]
+	if !ok {
+		return "", errMrMidNotFound
+	}
+	return s + "\r\n", 0
+}
+
 func init() {
 	regAW(dK32, "FormatMessage", func(e *Emu, w bool) uint64 {
 		flags, id := e.Arg32(0), e.Arg32(2)
@@ -126,11 +134,16 @@ func init() {
 			}
 			text = e.strArg(1, w)
 		case flags&(fmtFromSystem|fmtFromHModule) != 0:
-			s, ok := winMessages[id]
-			if !ok || flags&fmtFromSystem == 0 {
-				return e.fail(errMrMidNotFound)
+			code := uint32(errMrMidNotFound)
+			if flags&fmtFromHModule != 0 {
+				text, code = e.findMessage(e.Arg(1), id, e.Arg32(3))
 			}
-			text = s + "\r\n"
+			if code != 0 && flags&fmtFromSystem != 0 {
+				text, code = systemMessage(id)
+			}
+			if code != 0 {
+				return e.fail(code)
+			}
 		default:
 			return e.fail(errInvalidParameter)
 		}

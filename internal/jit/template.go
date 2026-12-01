@@ -379,6 +379,9 @@ func (sp *space) reuseKey(b *cpu.Block) (*tplStore, uint64) {
 	}
 	sp.tr.ops = ops
 	sp.key = appendKey(sp.key[:0], b.IP(), ops, sp.broken, sp.count)
+	if sp.noFP { // the plan differs: bit 1 of the settings byte
+		sp.key[1] |= 2
+	}
 	return st, st.hash(sp.key)
 }
 

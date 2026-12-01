@@ -169,18 +169,20 @@ func TestLoadLibraryExWNoInit(t *testing.T) {
 			name := h.wstr("mylib.dll")
 			hm := h.call(dK32, "LoadLibraryExW", name, 0, c.flags)
 			m := h.E.modByName["mylib.dll"]
-			if hm == 0 || m == nil {
-				t.Fatalf("load failed, err %d", h.lastError())
+			if hm == 0 || (m == nil) != (c.tag != 0) { // a data file is no module
+				t.Fatalf("load: handle %#x, module %v, err %d", hm, m != nil, h.lastError())
 			}
-			if hm != m.Base|c.tag {
-				t.Errorf("handle %#x, want base %#x | %d", hm, m.Base, c.tag)
+			if hm&0xFFFF != c.tag || c.tag == 0 && hm != m.Base {
+				t.Errorf("handle %#x, want tag %d", hm, c.tag)
 			}
-			if m.initDone {
+			if m != nil && m.initDone {
 				t.Error("DllMain ran")
 			}
-			// a normal load afterwards initialises it and returns the plain base
-			if got := h.call(dK32, "LoadLibraryW", name); got != m.Base || !m.initDone {
-				t.Errorf("LoadLibraryW after = %#x initDone=%v", got, m.initDone)
+			// a normal load afterwards initialises the module
+			got := h.call(dK32, "LoadLibraryW", name)
+			m = h.E.modByName["mylib.dll"]
+			if m == nil || got != m.Base || !m.initDone || (got == hm) != (c.tag == 0) {
+				t.Fatalf("LoadLibraryW after = %#x, handle %#x", got, hm)
 			}
 			// once loaded as an image, a data-file load returns the module
 			if got := h.call(dK32, "LoadLibraryExW", name, 0, c.flags); got != m.Base {

@@ -7,12 +7,12 @@ const maxBlockOps = 64
 type sharedCode struct{}
 
 // decoder reads guest code for predecoding. Reads panic with *mem.Fault on
-// unmapped code and sharedCode{} on code in a shared chunk.
+// unmapped or uncommitted code and sharedCode{} on code in a shared chunk.
 type decoder struct {
 	m     *mem.Memory
 	pos   uint64
 	cbase uint64
-	chunk *[mem.ChunkSize]byte
+	code  []byte // the accessible bytes from cbase (mem.CodeRun)
 	rex   uint8
 	osz   uint8
 	p66   bool
@@ -22,17 +22,16 @@ type decoder struct {
 }
 
 func (d *decoder) u8() uint8 {
-	if off := d.pos - d.cbase; off < mem.ChunkSize && d.chunk != nil {
+	if off := d.pos - d.cbase; off < uint64(len(d.code)) {
 		d.pos++
-		return d.chunk[off]
+		return d.code[off]
 	}
 	if d.m.Shared(d.pos) {
 		panic(sharedCode{})
 	}
-	d.chunk = d.m.CodeChunk(d.pos)
-	d.cbase = d.pos &^ (mem.ChunkSize - 1)
+	d.code, d.cbase = d.m.CodeRun(d.pos)
 	d.pos++
-	return d.chunk[d.pos-1-d.cbase]
+	return d.code[d.pos-1-d.cbase]
 }
 
 func (d *decoder) u16() uint16 { lo := uint16(d.u8()); return lo | uint16(d.u8())<<8 }

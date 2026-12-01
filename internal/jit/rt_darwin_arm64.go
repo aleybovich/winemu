@@ -114,3 +114,14 @@ func Call(code, state uintptr) (ret uintptr) { return call(code, state) }
 //
 //go:noescape
 func call(code, state uintptr) (ret uintptr)
+
+// CallFP is Call that also returns the cumulative exception flags (FPSR)
+// the host's floating-point instructions raised in the generated code: FPSR
+// is cleared at entry and read at the return, in assembly.
+//
+//go:uintptrescapes
+//go:noinline
+func CallFP(code, state uintptr) (ret, fpsr uintptr) { return callFP(code, state) }
+
+//go:noescape
+func callFP(code, state uintptr) (ret, fpsr uintptr)

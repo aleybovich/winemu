@@ -9,11 +9,14 @@ package cpu
 // vshr, ...) on the operands the reference reads, in its order (the source
 // operand is read, and may fault, before anything is written).
 //
-// What the reference does, and so these handlers: arithmetic is the host's
-// IEEE arithmetic in round-to-nearest with x86 NaN results (nanResult*);
-// MXCSR is never written (no exception flags) and only its rounding control
-// is read, by the conversions to integer that round (CVTSD2SI, CVTSS2SI,
-// CVTPS2DQ, CVTPD2DQ: rcRound); DAZ/FTZ are ignored; COMIS and UCOMIS set
+// The floating-point instructions: the reference computes them exactly
+// under MXCSR (fpx.go: rounding control, DAZ, FTZ, the status flags,
+// unmasked exceptions). The handlers here use the host's IEEE arithmetic
+// only where that and PE are the reference's whole effect — default control
+// bits and an operation that raises no other flag (CPU.FPExact, plain64,
+// fastResult64); PE they set themselves — and run the instruction on the
+// reference otherwise
+// (opFallback, as the locked ops do: not ext). COMIS and UCOMIS set
 // ZF/PF/CF and clear OF/SF/AF (fcomi), which replaces any pending lazy
 // flag record; a memory operand is read with the width the reference reads,
 // which is the width of the x86 operand (m64 for CVTPS2PD and CVTDQ2PD, whose
@@ -167,35 +170,149 @@ func (c *CPU) sseSrc(o *op, n uint8) (v Vec) {
 	return v
 }
 
-// ADD/MUL/SUB/MIN/DIV/MAX PS, PD, SS, SD (sub: the opcode 58..5F).
-func opSseArith(c *CPU, o *op) bool {
-	s := c.sseSrc(o, o.sz)
-	d := &c.X[o.r&15]
-	switch o.imm {
-	case pNone:
-		for i := 0; i < 4; i++ {
-			d.SetF32(i, farith32(o.sub, d.F32(i), s.F32(i)))
-		}
-	case p66:
-		for i := 0; i < 2; i++ {
-			d.SetF64(i, farith(o.sub, d.F64(i), s.F64(i)))
-		}
-	case pF3:
-		d.SetF32(0, farith32(o.sub, d.F32(0), s.F32(0)))
-	default:
-		d.SetF64(0, farith(o.sub, d.F64(0), s.F64(0)))
+// arith64 is the host's op on the float64 bits a and b; false: not x86's
+// whole effect but for PE (fpx.go).
+func arith64(op uint8, a, b uint64) (uint64, bool) {
+	if !plain64(a) || !plain64(b) {
+		return 0, false
+	}
+	r := math.Float64bits(farith(op, math.Float64frombits(a), math.Float64frombits(b)))
+	return r, fastResult64(op, a, b, r)
+}
+
+// arith32 is arith64 for float32 bits.
+func arith32(op uint8, a, b uint32) (uint32, bool) {
+	if !plain32(a) || !plain32(b) {
+		return 0, false
+	}
+	r := math.Float32bits(farith32(op, math.Float32frombits(a), math.Float32frombits(b)))
+	return r, fastResult32(op, a, b, r)
+}
+
+// inexact64 reports whether r, arith64's result of op on a and b, is
+// inexact (PE), from the residual of the operation; ok false: the residual
+// could be tiny itself (the reference decides).
+func inexact64(op uint8, a, b, r uint64) (inexact, ok bool) {
+	x, y, v := math.Float64frombits(a), math.Float64frombits(b), math.Float64frombits(r)
+	switch op {
+	case 0x58:
+		return inexactSum(x, y, v), true
+	case 0x5C:
+		return inexactSum(x, -y, v), true
+	case 0x59:
+		return math.FMA(x, y, -v) != 0, r<<1 == 0 || r>>52&0x7FF >= resExp64 // a zero product is a zero operand's
+	case 0x5E:
+		return math.FMA(v, y, -x) != 0, a<<1 == 0 || a>>52&0x7FF >= resExp64
+	}
+	return false, true // MIN, MAX
+}
+
+// inexact32 is inexact64 for float32 bits; their products are exact in
+// float64.
+func inexact32(op uint8, a, b, r uint32) bool {
+	x, y, v := math.Float32frombits(a), math.Float32frombits(b), math.Float32frombits(r)
+	switch op {
+	case 0x58:
+		return inexactSum32(x, y, v)
+	case 0x5C:
+		return inexactSum32(x, -y, v)
+	case 0x59:
+		return float64(v) != float64(x)*float64(y)
+	case 0x5E:
+		return float64(v)*float64(y) != float64(x)
 	}
 	return false
 }
 
-// UCOMISS/COMISS (sz 4), UCOMISD/COMISD (sz 8): the flags, eagerly.
+// ADD/MUL/SUB/MIN/DIV/MAX PS, PD, SS, SD (sub: the opcode 58..5F): the
+// host's arithmetic where it is x86's whole effect, else the reference.
+// While PE is clear the handler finds out whether to set it.
+func opSseArith(c *CPU, o *op) bool {
+	if c.FPExact() {
+		return opFallback(c, o)
+	}
+	s := c.sseSrc(o, o.sz)
+	d := &c.X[o.r&15]
+	pe := c.MXCSR&mxPE == 0
+	switch o.imm {
+	case pF2:
+		a, b := d.Q(0), s.Q(0)
+		r, ok := arith64(o.sub, a, b)
+		if ok && pe {
+			pe, ok = inexact64(o.sub, a, b, r)
+		}
+		if !ok {
+			return opFallback(c, o)
+		}
+		d.SetQ(0, r)
+	case pF3:
+		a, b := d.D(0), s.D(0)
+		r, ok := arith32(o.sub, a, b)
+		if !ok {
+			return opFallback(c, o)
+		}
+		pe = pe && inexact32(o.sub, a, b, r)
+		d.SetD(0, r)
+	case p66:
+		var r [2]uint64
+		ix := false
+		for i := range r {
+			a, b := d.Q(i), s.Q(i)
+			v, ok := arith64(o.sub, a, b)
+			if ok && pe {
+				var i0 bool
+				i0, ok = inexact64(o.sub, a, b, v)
+				ix = ix || i0
+			}
+			if !ok {
+				return opFallback(c, o)
+			}
+			r[i] = v
+		}
+		d.SetQ(0, r[0])
+		d.SetQ(1, r[1])
+		pe = ix
+	default:
+		var r [4]uint32
+		ix := false
+		for i := range r {
+			a, b := d.D(i), s.D(i)
+			v, ok := arith32(o.sub, a, b)
+			if !ok {
+				return opFallback(c, o)
+			}
+			ix = ix || pe && inexact32(o.sub, a, b, v)
+			r[i] = v
+		}
+		for i, v := range r {
+			d.SetD(i, v)
+		}
+		pe = ix
+	}
+	if pe {
+		c.MXCSR |= mxPE
+	}
+	return false
+}
+
+// UCOMISS/COMISS (sz 4), UCOMISD/COMISD (sz 8): the flags, eagerly. A
+// denormal, infinite or NaN operand goes to the reference (DE, IE).
 func opSseComis(c *CPU, o *op) bool {
+	if c.FPExact() {
+		return opFallback(c, o)
+	}
 	s := c.sseSrc(o, o.sz)
 	d := &c.X[o.r&15]
 	var a, b float64
 	if o.sz == 8 {
+		if !plain64(d.Q(0)) || !plain64(s.Q(0)) {
+			return opFallback(c, o)
+		}
 		a, b = d.F64(0), s.F64(0)
 	} else {
+		if !plain32(d.D(0)) || !plain32(s.D(0)) {
+			return opFallback(c, o)
+		}
 		a, b = float64(d.F32(0)), float64(s.F32(0))
 	}
 	c.lf.kind = lfNone // fcomi writes every arithmetic flag
@@ -203,8 +320,15 @@ func opSseComis(c *CPU, o *op) bool {
 	return false
 }
 
-// CVTSI2SS (imm pF3) / CVTSI2SD (pF2) xmm, r/m32 or r/m64 (sz).
+// inexactInt reports whether f, the conversion of v, is not v (PE). 2^63
+// is tested apart: the conversion back would not be defined.
+func inexactInt(v int64, f float64) bool { return f == 1<<63 || int64(f) != v }
+
+// CVTSI2SS (imm pF3) / CVTSI2SD (pF2) xmm, r/m32 or r/m64 (sz): PE at most.
 func opSseCvtIF(c *CPU, o *op) bool {
+	if c.FPExact() {
+		return opFallback(c, o)
+	}
 	var iv uint64
 	if o.mem {
 		c.IP0 = o.ip
@@ -212,23 +336,33 @@ func opSseCvtIF(c *CPU, o *op) bool {
 	} else {
 		iv = c.R[o.rm]
 	}
+	v := int64(iv)
+	if o.sz != 8 {
+		v = int64(int32(iv))
+	}
 	d := &c.X[o.r&15]
-	switch {
-	case o.imm == pF3 && o.sz == 8:
-		d.SetF32(0, float32(int64(iv)))
-	case o.imm == pF3:
-		d.SetF32(0, float32(int32(iv)))
-	case o.sz == 8:
-		d.SetF64(0, float64(int64(iv)))
-	default:
-		d.SetF64(0, float64(int32(iv)))
+	var f float64
+	if o.imm == pF3 {
+		f32 := float32(v)
+		d.SetF32(0, f32)
+		f = float64(f32)
+	} else {
+		f = float64(v)
+		d.SetF64(0, f)
+	}
+	if c.MXCSR&mxPE == 0 && inexactInt(v, f) {
+		c.MXCSR |= mxPE
 	}
 	return false
 }
 
 // CVTTSS2SI/CVTTSD2SI (sub bit 0 clear: truncation), CVTSS2SI/CVTSD2SI
-// (MXCSR rounding control) r32 or r64 (sub bit 1), xmm/m32 or xmm/m64.
+// (round to nearest here) r32 or r64 (sub bit 1), xmm/m32 or xmm/m64: PE at
+// most, unless the result is the integer indefinite (IE: the reference).
 func opSseCvtFI(c *CPU, o *op) bool {
+	if c.FPExact() {
+		return opFallback(c, o)
+	}
 	s := c.sseSrc(o, o.sz)
 	var v float64
 	if o.imm == pF3 {
@@ -236,67 +370,49 @@ func opSseCvtFI(c *CPU, o *op) bool {
 	} else {
 		v = s.F64(0)
 	}
-	if o.sub&1 == 0 {
-		v = math.Trunc(v)
-	} else {
-		v = c.rcRound(v)
+	n := math.Trunc(v)
+	if o.sub&1 != 0 {
+		n = math.RoundToEven(v)
 	}
+	r := uint64(cvtI32(n))
 	if o.sub&2 != 0 {
-		c.R[o.r] = cvtI64(v)
-	} else {
-		c.R[o.r] = uint64(cvtI32(v))
+		r = cvtI64(n)
+	}
+	if r == 1<<31 || r == 1<<63 {
+		return opFallback(c, o)
+	}
+	c.R[o.r] = r
+	if n != v {
+		c.MXCSR |= mxPE
 	}
 	return false
 }
 
-// The conversions of 0F 5A, 5B and E6 (sub: the opcode).
+// The conversions of 0F 5A, 5B and E6 (sub: the opcode): CVTDQ2PD is exact
+// and CVTDQ2PS raises PE at most; the others are left to the reference.
 func opSseCvt(c *CPU, o *op) bool {
-	s := c.sseSrc(o, o.sz)
-	d := &c.X[o.r&15]
-	switch o.sub {
-	case 0x5A:
-		switch o.imm {
-		case pNone: // CVTPS2PD
-			a, b := s.F32(0), s.F32(1)
-			d.SetF64(0, float64(a))
-			d.SetF64(1, float64(b))
-		case p66: // CVTPD2PS
-			a, b := s.F64(0), s.F64(1)
-			d.SetF32(0, float32(a))
-			d.SetF32(1, float32(b))
-			d.SetQ(1, 0)
-		case pF3:
-			d.SetF64(0, float64(s.F32(0)))
-		default:
-			d.SetF32(0, float32(s.F64(0)))
-		}
-	case 0x5B:
+	switch {
+	case o.sub == 0xE6 && o.imm == pF3: // CVTDQ2PD
+		s := c.sseSrc(o, o.sz)
+		var r Vec
+		r.SetF64(0, float64(int32(s.D(0))))
+		r.SetF64(1, float64(int32(s.D(1))))
+		c.X[o.r&15] = r
+		return false
+	case o.sub == 0x5B && o.imm == pNone && !c.FPExact(): // CVTDQ2PS
+		s := c.sseSrc(o, o.sz)
+		d := &c.X[o.r&15]
 		for i := 0; i < 4; i++ {
-			switch o.imm {
-			case pNone:
-				d.SetF32(i, float32(int32(s.D(i))))
-			case p66:
-				d.SetD(i, cvtI32(c.rcRound(float64(s.F32(i)))))
-			default:
-				d.SetD(i, cvtI32(math.Trunc(float64(s.F32(i)))))
+			v := int32(s.D(i))
+			f := float32(v)
+			d.SetF32(i, f)
+			if inexactInt(int64(v), float64(f)) {
+				c.MXCSR |= mxPE
 			}
 		}
-	default: // 0xE6
-		var r Vec
-		switch o.imm {
-		case p66: // CVTTPD2DQ
-			r.SetD(0, cvtI32(math.Trunc(s.F64(0))))
-			r.SetD(1, cvtI32(math.Trunc(s.F64(1))))
-		case pF2: // CVTPD2DQ
-			r.SetD(0, cvtI32(c.rcRound(s.F64(0))))
-			r.SetD(1, cvtI32(c.rcRound(s.F64(1))))
-		default: // CVTDQ2PD
-			r.SetF64(0, float64(int32(s.D(0))))
-			r.SetF64(1, float64(int32(s.D(1))))
-		}
-		*d = r
+		return false
 	}
-	return false
+	return opFallback(c, o)
 }
 
 // The 66 0F integer operations of sseIntOps (sub: the opcode).

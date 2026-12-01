@@ -152,3 +152,26 @@ func TestIntegHostWaitKeepsSiblingAlive(t *testing.T) {
 		t.Fatal("sibling wait did not return")
 	}
 }
+
+// The pick loop asks every thread once, in turn from the one after the last
+// pick, and counts the runnable ones.
+func TestPickThreadAsksEachOnce(t *testing.T) {
+	h := newTestEmu(t)
+	e := h.E
+	old, rr := e.threads, e.rr
+	t.Cleanup(func() { e.threads, e.rr = old, rr })
+	const n = 5
+	var asked [n]int
+	ready := [n]bool{0: true, 1: true, 4: true}
+	e.threads, e.rr = nil, 0
+	for i := range n {
+		e.threads = append(e.threads, &Thread{waiting: true, wait: func() bool { asked[i]++; return ready[i] }})
+	}
+	for _, want := range []int{0, 1, 4, 0} {
+		asked = [n]int{}
+		pick, count := e.pickThread(time.Now())
+		if pick != e.threads[want] || count != 3 || asked != [n]int{1, 1, 1, 1, 1} {
+			t.Errorf("want thread %d of 3 runnable: got %v, %d runnable, asked %v", want, pick == e.threads[want], count, asked)
+		}
+	}
+}

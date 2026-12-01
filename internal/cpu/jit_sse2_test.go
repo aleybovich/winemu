@@ -213,9 +213,12 @@ func TestJITSse2NotTranslated(t *testing.T) {
 	}
 }
 
-// Bail-outs: a NaN result or an unrepresentable conversion leaves before
-// the op (the Go handler computes the reference's result); the inputs next
-// to them stay native.
+// Bail-outs: an operation x86 treats differently from the host (a NaN or
+// infinite or denormal operand, a zero divisor, a product or quotient that
+// may be tiny, a conversion that may not fit: jit/sse2.go) leaves before
+// the op, decided on the operands (the reference computes the result and
+// the MXCSR flags); the inputs next to them stay native, overflow and
+// inexact results included (their flags come from the host).
 func TestJITSse2Bail(t *testing.T) {
 	x := newExec(t, 1<<20)
 	inf, nan := math.Inf(1), math.NaN()
@@ -227,14 +230,14 @@ func TestJITSse2Bail(t *testing.T) {
 		bail bool
 	}{
 		{"f2 0f 58 c1", 1, nan, true}, {"f2 0f 58 c1", nan, 1, true}, {"f2 0f 58 c1", snan, nnan, true}, {"f2 0f 58 c1", nnan, snan, true},
-		{"f2 0f 58 c1", inf, -inf, true}, {"f2 0f 58 c1", inf, inf, false}, {"f2 0f 58 c1", 1e308, 1e308, false},
-		{"f2 0f 58 c1", 0, math.Copysign(0, -1), false}, {"f2 0f 58 c1", 5e-324, 5e-324, false},
+		{"f2 0f 58 c1", inf, -inf, true}, {"f2 0f 58 c1", inf, inf, true}, {"f2 0f 58 c1", 1e308, 1e308, false},
+		{"f2 0f 58 c1", 0, math.Copysign(0, -1), false}, {"f2 0f 58 c1", 5e-324, 5e-324, true}, {"f2 0f 58 c1", 1, 2.2250738585072009e-308, true}, {"f2 0f 58 c1", 4.5e-308, -4.4e-308, false},
 		{"f2 0f 5c c1", inf, inf, true}, {"f2 0f 5c c1", 1, 1, false}, {"f2 0f 5c c1", snan, 1, true},
-		{"f2 0f 59 c1", 0, inf, true}, {"f2 0f 59 c1", 1e-200, 1e-200, false}, {"f2 0f 59 c1", -1, nnan, true},
-		{"f2 0f 5e c1", 0, 0, true}, {"f2 0f 5e c1", inf, inf, true}, {"f2 0f 5e c1", 1, 0, false}, {"f2 0f 5e c1", -1, 3, false},
+		{"f2 0f 59 c1", 0, inf, true}, {"f2 0f 59 c1", 1e-200, 1e-200, true}, {"f2 0f 59 c1", 1e-100, 1e-100, false}, {"f2 0f 59 c1", 1e200, 1e200, false}, {"f2 0f 59 c1", 0, 1e-300, false}, {"f2 0f 59 c1", -1, nnan, true},
+		{"f2 0f 5e c1", 0, 0, true}, {"f2 0f 5e c1", inf, inf, true}, {"f2 0f 5e c1", 1, 0, true}, {"f2 0f 5e c1", 1e-200, 1e200, true}, {"f2 0f 5e c1", 0, 1e300, false}, {"f2 0f 5e c1", 1e200, 1e-200, false}, {"f2 0f 5e c1", -1, 3, false},
 		{"f3 0f 58 c1", 1, nan, true}, {"f3 0f 58 c1", inf, -inf, true}, {"f3 0f 58 c1", 1, 2, false},
 		{"f3 0f 5c c1", nnan, 2, true}, {"f3 0f 59 c1", inf, 0, true}, {"f3 0f 5e c1", 0, 0, true}, {"f3 0f 5e c1", 1, 3, false},
-		{"f2 0f 2c c1", 0, 2147483647.9, false}, {"f2 0f 2c c1", 0, 2147483648, true}, {"f2 0f 2c c1", 0, -2147483648.9, false},
+		{"f2 0f 2c c1", 0, 2147483647.9, false}, {"f2 0f 2c c1", 0, 2147483648, true}, {"f2 0f 2c c1", 0, -2147483648.9, true}, {"f2 0f 2c c1", 0, -2147483647.9, false}, {"f2 0f 2c c1", 0, 5e-324, false},
 		{"f2 0f 2c c1", 0, -2147483649, true}, {"f2 0f 2c c1", 0, nan, true}, {"f2 0f 2c c1", 0, inf, true}, {"f2 0f 2c c1", 0, -0.9, false},
 		{"f2 48 0f 2c c1", 0, 9223372036854774784, false}, {"f2 48 0f 2c c1", 0, 9223372036854775808, true},
 		{"f2 48 0f 2c c1", 0, -9223372036854775808, true}, {"f2 48 0f 2c c1", 0, -9223372036854774784, false},

@@ -412,6 +412,58 @@ are never read, `cpu.JITLayout`).
   the flag state field by field against the handlers; `TestJITDeadRecordChain`;
   `TestJITDeadRecordRandom`).
 
+## Floating point and MXCSR (FP1)
+
+The reference executes every SSE floating-point instruction exactly under MXCSR
+(internal/cpu/fpx.go, docs/engine.md). Native code (internal/jit/sse2.go: scalar
+ADD/SUB/MUL/DIV, COMIS/UCOMIS, CVTSI2SS/SD, CVTTSS2SI/CVTTSD2SI) must give the same
+result **and the same MXCSR**; FPCR is still never written.
+
+- **Control bits** (rounding control, DAZ, FTZ, exception masks). The host computes in
+  round to nearest without flushing, which is x86's default. A thread whose control bits
+  are not the default (`cpu.CPU.FPExact`) must not run native floating-point code. The
+  bits change only in LDMXCSR, FXRSTOR, XRSTOR and API code, all exits to Go, never
+  inside native code, so `ExecBlock` checks at the call (`space.setFP`): the space is
+  flushed and from then on plans end before these kinds (`fpMode`; `noFP`, bit 1 of the
+  settings byte of the template key, so such translations are templates of their own);
+  the Go handler then runs the instruction on the reference. The setting is per space,
+  i.e. per guest process: a default-mode thread of that process stays correct (its
+  handlers decide per thread) and loses only native floating point. After 2^16 calls
+  without a thread in the exact mode the space is flushed back. An unmasked exception
+  is a non-default control bit, so it is always raised by the reference.
+- **IE, ZE, OE, PE** are the host's. `CallFP` (rt_darwin_arm64.s) clears FPSR before the
+  generated code is entered and reads it when it returns, before any Go code runs
+  (Go's own arithmetic pollutes FPSR; a signal restores it on return); `ExecBlock` ORs
+  IOC, DZC, OFC and IXC into MXCSR (`mxcsrOf`). For the operations that complete
+  natively ARM raises each exactly when x86 raises the corresponding flag. Cost: two
+  system-register instructions per call, nothing per operation; PE need not be set.
+- **DE, UE and NaNs** have no usable host counterpart (IDC needs FPCR.FZ; UFC is
+  tininess *before* rounding, x86 detects it after). Such an operation leaves through
+  the op's bail-out stub **before** the host's floating-point instruction, decided on the
+  operands' bits: a denormal, infinite or NaN operand, a zero divisor, a MUL or DIV
+  whose exponents allow a tiny result (`ex + ey < bias + 2`, `ex + bias < ey + 2`; a
+  zero operand is exempt), a CVTT source whose exponent reaches the destination width.
+  A bail-out after the host instruction is not allowed: FPSR would then hold a flag of
+  an instruction that was not retired, and the state at the exit would not be the
+  reference's (checkjit compares MXCSR and found exactly this in the first version).
+- **Cost in the default state** (host instructions per operation): five per operand
+  (the bits, the exponent field less one against its range, one branch), three more for
+  MUL and DIV; the test of a zero operand and everything a bail-out needs (RIP) are out
+  of line (`fpTail`). The former test of the result (FCMP, RIP stored, a branch) is gone;
+  CVTSI2 pays nothing. Measured against the state without MXCSR support, host
+  instructions retired: a loop of scalar double arithmetic (two divisions, a
+  multiplication, two additions, a conversion and a compare per iteration) +22 % (wall
+  time within noise); `t_bench.exe` (sieve, 120×120 matrix product, string hashing)
+  +2 %; integer programs within noise. Candidates if it matters: native packed forms with
+  the same guards; skipping the test of an operand the block has tested already.
+- **Tests**: internal/cpu/fpx_test.go (`TestFPExactOracle`: every scalar form × 16
+  MXCSR modes × all engines against a math/big oracle; `TestFPNativeDefault`: native in
+  the default mode, flags from FPSR; `TestFPModeSwitchLoop`, `TestFPThreads`: mode
+  changes in a hot loop, across chained blocks, slices and threads of one space;
+  `TestFPModeTemplates`: templates of both modes, the way back to native code;
+  `TestFPUnmasked`, `TestFPDPStages`, `TestFPLoadControl`), internal/cpu/jit_sse2_test.go (`TestJITSse2Bail`: the bail-out
+  rules); the differential tests compare MXCSR (`outcome`).
+
 ## Probe reuse (MA1)
 
 The inline lookup of a memory access is 8–9 host instructions with two dependent
@@ -443,8 +495,9 @@ once (internal/jit/reuse.go).
   `full` (out of line, `emitReuse`) computes the address, runs the lookup as without
   reuse (miss: the op's slow-path exit, or its shared variant), performs the access at
   `[X8, X10]` and comes back; so a frame that straddles a chunk end stays native.
-- **Exactness**: `X16 != 0` says that the anchor's lookup hit chunk C for A and that the
-  whole range lies in C, so the reused access neither leaves C nor straddles, and the full
+- **Exactness**: `X16 != 0` says that the anchor's lookup hit chunk C for A in the load or
+  store table (so C is fully committed: a hit in the paged table leaves `X16 = 0`, "Paged
+  chunks") and that the whole range lies in C, so the reused access neither leaves C nor straddles, and the full
   lookup would hit the same entry: native code never writes the tables and runs no Go
   code ("Sync rule with chains"), and an anchor lives inside one execution of one block
   (translator state starts empty per block; nothing enters a block after its head; every
@@ -476,6 +529,99 @@ once (internal/jit/reuse.go).
 - **Tests**: internal/cpu/jit_probe_reuse_test.go (each form, the anchor's range checks,
   base tracking, the fuzz `genReuseInstr`); internal/cpu/jit_combo_test.go combines it
   with deferred records, SSE memory forms, shared memory and self-modifying stores.
+
+## Paged chunks
+
+A chunk with an uncommitted page (docs/engine.md "Commit state per page") is in
+neither the load nor the store table, so the inline lookup and its second-way
+probe miss. Such a miss alone would end in the slow-path exit (correct, about 760
+host instructions per access), so the out-of-line second-way probe (`emitWay`,
+internal/jit/translate.go) goes on to the paged table of the `mem.Cache`
+(`mem.CacheLayout.Paged`, `cpu.CPULayout.PagedTable`) before it gives up. The
+probe is not part of the translation: the executor keeps **one copy per table
+and access width** (loads and stores of up to 1, 2, 4, 8 and 16 bytes) in a
+small arena of its own (`Executor.makePaged`, `emitPagedHelper`), and Go puts
+their addresses into the CPU before native code is entered
+(`cpu.JITExit.Paged`, as `IndTable`). A lookup's out-of-line code is
+
+    lab:  ADD  X9, X9, #16 ; LDR X11, [X9, #table+tag] ; EON X11, X11, X6, LSR #16
+          CBZ  X11, back              ; the second entry hit: into the lookup
+          ADR  X8, ret                ; in neither entry: the paged table
+          LDR  X11, [X19, #helper]    ; cpu.JITExit.Paged[table][width]
+          BR   X11
+    ret:  B    miss                   ; the lookup's miss, as before
+          B    done                   ; behind the lookup and its anchor code
+
+and the probe, called with its return pair in X8:
+
+        UBFX X9, X6, #16, #6 ; ADD X9, X19, X9, LSL #5   ; the slot
+        LDR  X11, [X9, #paged+tag] ; EON X11, X11, X6, LSR #16
+        CBZ  X11, hit
+        ADD  X9, X9, #16                                 ; second entry
+        LDR  X11, [X9, #paged+tag] ; EON X11, X11, X6, LSR #16
+        CBNZ X11, out
+    hit:
+        LDR  X9, [X9, #paged+chunk]      ; the chunk's page record (mem pchunk)
+        LDRH W11, [X9, #r or #w]         ; pages a load / a store may access, live
+        UBFX X10, X6, #12, #4 ; LSRV W11, W11, W10
+        TBZ  W11, #0, out                ; not this page: Go (the fault, or the store slow path)
+        AND  X10, X6, #0xfff ; ADD X10, X10, #n-1 ; TBNZ X10, #12, out   ; (n > 1) across the page end: Go
+        AND  X10, X6, #0xffff            ; what the lookup leaves
+        ADD  X11, X8, #4 ; LDR X8, [X9, #chunk]
+        BR   X11                         ; hit: ret+4
+    out:
+        BR   X8                          ; miss: ret
+
+- **Fully committed chunks run what they ran**: the inline lookup is unchanged
+  instruction for instruction, and a hit in the second entry is one
+  instruction shorter (`CBZ back` in place of `CBNZ miss; B back`).
+- **Code size.** The probe costs four instructions per lookup (the call and
+  the two continuations) instead of a copy of itself. It holds no address and
+  reaches the tables through X19, so the same copy serves every address space
+  and every installed template: translations stay position independent, with
+  no relocation. The two indirect branches are the only ones in a body
+  besides the indirect probe (`BR X11`; the register audit knows it).
+- **The full path of a reused access** ("Probe reuse": taken when the anchor's
+  range is not in one chunk, or the chunk is paged) is out of line already and
+  calls a complete lookup the same way (`emitLookupHelper`,
+  `cpu.JITExit.Lookup`: both entries of the slot, the straddle test, then the
+  paged probe), in place of an inline copy of the lookup with its own
+  second-way code: `ADR X8, ret; LDR X11, [X19, #lookup]; BR X11; ret: B miss`
+  and the access. That path costs about five host instructions and two
+  indirect branches more per access than the inline copy did; it is the
+  fallback of the anchor, not the hit path of a fully committed chunk (which
+  is the anchor's `LDR X0, [X16, #off]`).
+- **Measured** (`gohello`, a short Go guest whose cost is translation: 3950
+  blocks with 23,100 lookups, 8,500 of them full paths of reused accesses;
+  host instructions retired, median of three alternating runs): before paged
+  chunks 971 M with 6.27 MB of code; one probe per block (the previous form)
+  1032 M, 7.3 MB; this form 963 M, 6.18 MB. `t_bench` (no paged chunk, hot
+  loops): 1407 M / 1414 M / 1413 M.
+- **Live words**: the entry points at the page record; the word is loaded at
+  every access, so a commit or decommit inside a paged chunk (this thread's
+  API call, another thread, another process under the run lock) needs no
+  generation change, and a decommitted page misses at the very next access.
+  A chunk that becomes paged leaves the load/store tables at the next
+  `Cache.Sync`, as every chunk that leaves them ("Sync rule with chains"),
+  but alone: the generation only counts an eviction (docs/engine.md).
+- **Stores**: the store word is 0 for a chunk with a watched code page and
+  under checkjit (fast writes disabled), so those stores miss as they do in
+  the store table. It is a subset of the load word.
+- **No anchor from a paged hit** ("Probe reuse"): an anchor promises a range
+  of up to ±2048 bytes without further checks; in a paged chunk the pages of
+  that range may differ, so a paged hit leaves `X16 = 0` (its hit
+  continuation is the anchor's own out-of-line `MOV X16, #0; B done`, or sets
+  it) and every later access through that base runs the complete lookup.
+- **The shared variant** of an op is entered from the paged probe's miss
+  exactly as it was from the way-1 miss.
+- Guest CRT bodies are guest code: their accesses take the same path.
+- Templates hold no addresses, so the cross-space cache is unaffected; the
+  file format version of persistent templates is 4 (the identity hash covers
+  the CPU layout too).
+- **Tests**: internal/cpu/paged_test.go (`TestPagedNative`: a loop over a
+  paged chunk runs with native loads and stores and a handful of slow exits;
+  it takes one slow exit per iteration without the probe; `TestPagedEngines`,
+  `TestPagedChangeBetweenRuns` under jit and checkjit).
 
 ## Translation reuse across address spaces (R2)
 
@@ -860,7 +1006,8 @@ the general registers it writes and fails on a write outside the sanctioned form
 | V0, V1 | SSE temporaries | not audited (no V register is reserved) |
 
 Also checked: exactly one `RET` per block, directly after the write-back of the pinned
-registers (the shared tail); `BR` only as `BR X16` ending the indirect probe; the
+registers (the shared tail); `BR` only as `BR X16` ending the indirect probe and as
+`BR X11`, the call of the executor's paged probe or complete lookup ("Paged chunks"); the
 write-back stores exactly the pinned set above (a changed pin set fails the test until
 the table and the audit are updated). The decoder (`a64Writes`) knows the instruction
 classes internal/jit/a64 emits; **an encoding it does not know fails the test**, so a new

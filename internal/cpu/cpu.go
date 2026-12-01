@@ -59,6 +59,11 @@ const (
 	ExcStackBufOverrun   = 0xC0000409 // __fastfail
 	ExcAssertionFailure  = 0xC0000420
 	ExcFltInvalid        = 0xC0000090
+	ExcFltDenormal       = 0xC000008D
+	ExcFltDivZero        = 0xC000008E
+	ExcFltInexact        = 0xC000008F
+	ExcFltOverflow       = 0xC0000091
+	ExcFltUnderflow      = 0xC0000093
 	ExcArrayBoundsExceed = 0xC000008C
 )
 
@@ -130,6 +135,7 @@ type CPU struct {
 	rex    byte
 	p66    bool
 	rep    byte // 0, 0xF2, 0xF3
+	lock   bool // LOCK prefix
 	segB   uint64
 	ad32   bool
 	osz    uint8
@@ -140,9 +146,10 @@ type CPU struct {
 	ea     uint64
 	ripRel bool
 
-	// code fetch cache
+	// code fetch cache: the accessible bytes around the last fetch, from
+	// codeBase (mem.CodeRun: a chunk, or the committed pages of a paged one)
 	codeBase uint64
-	code     *[mem.ChunkSize]byte
+	code     []byte
 
 	// JIT exit protocol (jitlayout.go); last, so no other field moves.
 	JIT JITExit
@@ -155,11 +162,9 @@ func New(m *mem.Memory) *CPU {
 	return c
 }
 
-// noCode is the fetch-cache base meaning "no chunk cached": RIP - noCode is
-// at least ChunkSize for every user-mode (and every canonical low) address.
-// (^0 made every RIP below 64 KiB index the nil chunk.) Any base still
-// matches some 64 KiB of RIPs (here the non-canonical 1<<63...), so the fetch
-// hits also require a cached chunk.
+// noCode is the fetch-cache base meaning "nothing cached" (with no bytes
+// cached, so no RIP hits): RIP - noCode is at least ChunkSize for every
+// user-mode (and every canonical low) address.
 const noCode = 1 << 63
 
 // Clone returns a copy suitable for a new thread.
@@ -227,34 +232,35 @@ func (c *CPU) ud() {
 // instruction fetch
 
 func (c *CPU) f8() uint8 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize && c.code != nil {
+	if off := c.RIP - c.codeBase; off < uint64(len(c.code)) {
 		c.RIP++
-		return c.code[uint16(off)]
+		return c.code[off]
 	}
 	return c.f8slow()
 }
 
+// f8slow fetches a byte outside the cached bytes; it panics with *mem.Fault
+// when RIP is not accessible (an uncommitted page included).
 func (c *CPU) f8slow() uint8 {
 	ip := c.RIP
-	c.code = c.Mem.CodeChunk(ip)
-	c.codeBase = ip &^ (mem.ChunkSize - 1)
+	c.code, c.codeBase = c.Mem.CodeRun(ip)
 	c.RIP++
-	return c.code[uint16(ip-c.codeBase)]
+	return c.code[ip-c.codeBase]
 }
 
 func (c *CPU) f16() uint16 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize-1 && c.code != nil {
+	if off := c.RIP - c.codeBase; off < uint64(len(c.code)) && off+1 < uint64(len(c.code)) {
 		c.RIP += 2
-		return uint16(c.code[uint16(off)]) | uint16(c.code[uint16(off+1)])<<8
+		return uint16(c.code[off]) | uint16(c.code[off+1])<<8
 	}
 	lo := uint16(c.f8slow2())
 	return lo | uint16(c.f8slow2())<<8
 }
 
 func (c *CPU) f32() uint32 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize-3 && c.code != nil {
+	if off := c.RIP - c.codeBase; off < uint64(len(c.code)) && off+3 < uint64(len(c.code)) {
 		c.RIP += 4
-		return le.Uint32(c.code[uint16(off):])
+		return le.Uint32(c.code[off:])
 	}
 	return c.f32slow()
 }
@@ -268,9 +274,9 @@ func (c *CPU) f32slow() uint32 {
 
 // f8slow2 is f8 without inlining pressure (used by slow multi-byte paths).
 func (c *CPU) f8slow2() uint8 {
-	if off := c.RIP - c.codeBase; off < mem.ChunkSize && c.code != nil {
+	if off := c.RIP - c.codeBase; off < uint64(len(c.code)) {
 		c.RIP++
-		return c.code[uint16(off)]
+		return c.code[off]
 	}
 	return c.f8slow()
 }

@@ -106,8 +106,9 @@ func TestFiberSwitch(t *testing.T) {
 }
 
 // Inside a CreateFiber fiber the TEB stack fields describe the fiber's own
-// stack: StackLimit (+0x10) and DeallocationStack (+0x1478) at its
-// allocation base, below StackBase; back in the thread they are restored.
+// stack: DeallocationStack (+0x1478) at its allocation base, StackLimit
+// (+0x10) above the page that is never committed and the guard area
+// (stack.go), below StackBase; back in the thread they are restored.
 func TestFiberTEBStackFields(t *testing.T) {
 	h := newTestEmu(t)
 	teb := h.E.Cur.TEB
@@ -122,7 +123,7 @@ func TestFiberTEBStackFields(t *testing.T) {
 	f := h.call(dK32, "CreateFiber", 0x10000, routine, 0)
 	h.call(dK32, "SwitchToFiber", f)
 	base, lim, dst := h.r64(slots), h.r64(slots+8), h.r64(slots+16)
-	if lim == limit || lim >= base || dst != lim || h.r64(f+0x20) != dst {
+	if lim == limit || lim >= base || lim != dst+stackHardPage+stackGuardMin || h.r64(f+0x20) != dst {
 		t.Fatalf("in fiber: StackBase %#x StackLimit %#x DeallocationStack %#x (thread limit %#x)", base, lim, dst, limit)
 	}
 	if h.r64(teb+0x10) != limit || h.r64(teb+0x1478) != dealloc {

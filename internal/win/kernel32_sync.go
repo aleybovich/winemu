@@ -1,6 +1,9 @@
 package win
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const (
 	waitObject0   = 0
@@ -212,7 +215,7 @@ func (e *Emu) waitMany(hs []uint64, all bool, timeout uint32) uint64 {
 // owner thread ended without releasing it. Call with the kernel lock held.
 func isAbandoned(w waitable, t *Thread) bool {
 	m, ok := w.(*mutexObj)
-	return ok && m.owner != nil && m.owner != t && m.owner.gone.Load()
+	return ok && m.owner != nil && m.owner != t && (m.owner.gone.Load() || m.owner.endedFor(t))
 }
 
 func (e *Emu) endWaitIf() {
@@ -259,6 +262,7 @@ func (e *Emu) csEnter(cs uint64, try bool) bool {
 	if try {
 		return false
 	}
+	e.exitLocked()
 	e.block(func() bool { return m.R64(cs+16) == 0 }, infinite)
 	return false
 }
@@ -293,6 +297,7 @@ func (e *Emu) srwAcquire(l uint64, excl, try bool) bool {
 	if try {
 		return false
 	}
+	e.exitLocked()
 	if excl {
 		e.block(func() bool { return m.R64(l) == 0 }, infinite)
 	} else {
@@ -357,6 +362,7 @@ func (e *Emu) sleepCV(cv, lock uint64, kind int, timeout uint32) uint64 {
 		ok = e.srwAcquire(lock, kind == 1, true)
 	}
 	if !ok {
+		e.exitLocked()
 		m := e.Mem
 		switch kind {
 		case 0:
@@ -420,7 +426,7 @@ func (e *Emu) flsThreadExit(t *Thread) {
 func init() {
 	k := dK32
 	reg(k, "CreateThread", func(e *Emu) uint64 {
-		t, err := e.newThread(e.Arg(2), e.Arg(3), e.Arg(1))
+		t, err := e.newThreadStack(e.Arg(2), e.Arg(3), e.stackReserve(e.Arg(1), e.Arg32(4)&stackSizeIsReservation != 0))
 		if err != nil {
 			return e.fail(errNotEnoughMemory)
 		}
@@ -436,7 +442,7 @@ func init() {
 		if e.Arg(0) != pseudoProcess {
 			return e.fail(errAccessDenied)
 		}
-		t, err := e.newThread(e.Arg(3), e.Arg(4), e.Arg(2))
+		t, err := e.newThreadStack(e.Arg(3), e.Arg(4), e.stackReserve(e.Arg(2), e.Arg32(5)&stackSizeIsReservation != 0))
 		if err != nil {
 			return 0
 		}
@@ -449,7 +455,7 @@ func init() {
 		return t.Handle
 	})
 	reg(k, "CreateRemoteThreadEx", func(e *Emu) uint64 {
-		t, err := e.newThread(e.Arg(3), e.Arg(4), e.Arg(2))
+		t, err := e.newThreadStack(e.Arg(3), e.Arg(4), e.stackReserve(e.Arg(2), e.Arg32(5)&stackSizeIsReservation != 0))
 		if err != nil {
 			return 0
 		}
@@ -462,9 +468,6 @@ func init() {
 		return t.Handle
 	})
 	reg(k, "ExitThread", func(e *Emu) uint64 {
-		if e.Cur == e.threads[0] && e.liveThreads() == 1 {
-			e.exitProcess(e.Arg32(0))
-		}
 		e.exitThread(e.Arg32(0))
 		return 0
 	})
@@ -474,7 +477,10 @@ func init() {
 			return e.fail(errInvalidHandle)
 		}
 		if t == e.Cur {
-			e.exitThread(e.Arg32(1))
+			if e.lastThread(t) {
+				e.exitProcess(e.Arg32(1))
+			}
+			panic(threadExit{code: e.Arg32(1)}) // no detach calls
 		}
 		e.finishThread(t, e.Arg32(1))
 		return 1
@@ -487,6 +493,8 @@ func init() {
 		c := uint32(259)
 		if t.gone.Load() {
 			c = t.exitCode
+		} else if t.endedFor(e.Cur) {
+			c = e.ldr.exitCode
 		}
 		e.Mem.W32(e.Arg(1), c)
 		return 1
@@ -521,12 +529,7 @@ func init() {
 	reg(k, "SetThreadIdealProcessorEx", retTrue)
 	reg(k, "SetThreadGroupAffinity", retTrue)
 	reg(k, "GetThreadGroupAffinity", func(e *Emu) uint64 { e.Mem.W64(e.Arg(1), 0xF); e.Mem.W16(e.Arg(1)+8, 0); return 1 })
-	reg(k, "SetThreadStackGuarantee", func(e *Emu) uint64 {
-		if e.Arg(0) != 0 {
-			e.Mem.W32(e.Arg(0), 0)
-		}
-		return 1
-	})
+	reg(k, "SetThreadStackGuarantee", func(e *Emu) uint64 { return e.setStackGuarantee(e.Arg(0)) })
 	reg(k, "SetThreadDescription", func(e *Emu) uint64 {
 		if t := e.threadOf(e.Arg(0)); t != nil {
 			t.name = e.WStr(e.Arg(1))
@@ -546,11 +549,7 @@ func init() {
 		if t == nil {
 			return e.fail(errInvalidHandle)
 		}
-		x := ctxFromCPU(t.CPU)
-		if t == e.Cur {
-			x = e.callerContext()
-		}
-		e.writeContext(e.Arg(1), &x)
+		e.getContext(t, e.Arg(1))
 		return 1
 	})
 	reg(k, "SetThreadContext", func(e *Emu) uint64 {
@@ -558,9 +557,24 @@ func init() {
 		if t == nil || t == e.Cur {
 			return e.fail(errInvalidHandle)
 		}
-		x := e.readContext(e.Arg(1))
-		x.toCPU(t.CPU)
+		e.setContext(t, e.Arg(1))
 		return 1
+	})
+	reg(dNt, "NtGetContextThread", func(e *Emu) uint64 {
+		t := e.threadOf(e.Arg(0))
+		if t == nil {
+			return statusInvalidHandle
+		}
+		e.getContext(t, e.Arg(1))
+		return 0
+	})
+	reg(dNt, "NtSetContextThread", func(e *Emu) uint64 {
+		t := e.threadOf(e.Arg(0))
+		if t == nil || t == e.Cur {
+			return statusInvalidHandle
+		}
+		e.setContext(t, e.Arg(1))
+		return 0
 	})
 	reg(k, "GetThreadIOPendingFlag", func(e *Emu) uint64 { e.Mem.W32(e.Arg(1), 0); return 1 })
 
@@ -910,6 +924,7 @@ func init() {
 			}
 			return 1
 		case 1:
+			e.exitLocked()
 			e.block(func() bool { return m.R64(io)&3 != 1 }, infinite)
 			return 0
 		}
@@ -934,6 +949,7 @@ func init() {
 		m := e.Mem
 		v := m.R64(io)
 		if v&3 == 2 {
+			e.endWaitIf()
 			m.W32(pending, 0)
 			if ctxp != 0 {
 				m.W64(ctxp, v&^3)
@@ -944,6 +960,7 @@ func init() {
 			return e.fail(524)
 		}
 		if v&3 == 1 && flags&2 == 0 {
+			e.exitLocked()
 			e.block(func() bool { return m.R64(io)&3 != 1 }, infinite)
 			return 0
 		}
@@ -1117,14 +1134,47 @@ func init() {
 
 func (e *Emu) addrWaiters() map[*Thread]uint64 { return e.addrWait }
 
-func (e *Emu) liveThreads() int {
-	n := 0
-	for _, t := range e.threads {
-		if !t.exited {
-			n++
-		}
+// lastThread reports whether the process ends with t: there is no other
+// thread, or the process is ending and t is its exit thread.
+func (e *Emu) lastThread(t *Thread) bool {
+	return e.ldr.exitThread == t || !e.alive(t)
+}
+
+// alive reports whether a thread other than t keeps the process going.
+func (e *Emu) alive(t *Thread) bool {
+	return slices.ContainsFunc(e.threads, func(o *Thread) bool { return o != t && !o.exited && !o.doesIO() })
+}
+
+// doesIO reports a thread that only carries out an overlapped operation.
+func (t *Thread) doesIO() bool {
+	if !t.kernel {
+		return false
 	}
-	return n
+	switch t.pool.(type) {
+	case *fileOp, *npOp:
+		return true
+	}
+	return false
+}
+
+// getContext and setContext are GetThreadContext and SetThreadContext: the
+// ContextFlags name the parts they are about.
+func (e *Emu) getContext(t *Thread, a uint64) {
+	x := ctxFromCPU(t.CPU)
+	if t == e.Cur {
+		x = e.callerContext()
+	}
+	e.writeContextParts(a, &x, e.Mem.R32(a+ctxFlagsOff))
+}
+
+func (e *Emu) setContext(t *Thread, a uint64) {
+	x := e.readContext(a)
+	x.parts = e.Mem.R32(a + ctxFlagsOff)
+	rip := t.CPU.RIP
+	x.toCPU(t.CPU)
+	if t.waiting && t.CPU.RIP != rip { // sent somewhere else out of the call
+		e.endWaitOf(t)
+	}
 }
 
 // signal sets an event / releases a mutex or semaphore.

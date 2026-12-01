@@ -100,7 +100,7 @@ func (s *archState) diff(t *archState) string {
 			break
 		}
 	}
-	if f.Valid != g.Valid || f.Top != g.Top || f.CW != g.CW || f.SW != g.SW {
+	if f.Valid != g.Valid || f.MM != g.MM || f.Top != g.Top || f.CW != g.CW || f.SW != g.SW {
 		b.WriteString(" x87ctl")
 	}
 	if s.panicSummary != t.panicSummary {

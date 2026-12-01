@@ -18,6 +18,7 @@ type CRT struct {
 	fds         map[int]*fdEntry
 	iob         uint64
 	stdH        [3]uint64
+	quiet       bool       // a flush that never waits (flushAll)
 	mark        streamMark // crt_stdio.go
 	ctrlHandler bool       // signal() has registered its console control handler
 
@@ -298,11 +299,12 @@ func (c *CRT) exit(code uint32, handlers bool) {
 		c.runAtexit()
 	}
 	c.flushAll()
-	e.detachDLLs()
-	e.exitProcess(code)
+	e.shutdown(code)
 }
 
-// detachDLLs sends DLL_PROCESS_DETACH to native DLLs (best effort).
+// detachDLLs sends DLL_PROCESS_DETACH to native DLLs (best effort) as the
+// process ends, and calls the TLS callbacks of the program; from now on the
+// other threads stand still (frozen).
 func (e *Emu) detachDLLs() {
 	defer func() {
 		if r := recover(); r != nil {
@@ -311,16 +313,12 @@ func (e *Emu) detachDLLs() {
 			}
 		}
 	}()
-	for i := len(e.modules) - 1; i >= 0; i-- {
-		m := e.modules[i]
-		if !m.Native || !m.initDone || m == e.exe || !m.PE.IsDLL() {
-			continue
-		}
-		m.initDone = false
-		e.callTLSCallbacks(m, dllProcessDetach)
-		if m.Entry != 0 {
-			e.CallGuest(m.Entry, m.Base, dllProcessDetach, 1)
-		}
+	e.ldr.exitThread = e.Cur
+	for len(e.ldr.initOrder) > 0 {
+		e.detachModule(e.ldr.initOrder[len(e.ldr.initOrder)-1], 1)
+	}
+	if e.exe != nil && e.exe.initDone {
+		e.callTLSCallbacks(e.exe, dllProcessDetach)
 	}
 }
 
@@ -612,8 +610,8 @@ func init() {
 	})
 	reg(u, "exit", func(e *Emu) uint64 { e.crt.exit(e.Arg32(0), true); return 0 })
 	reg(u, "quick_exit", func(e *Emu) uint64 { e.crt.exit(e.Arg32(0), false); return 0 })
-	reg(u, "_exit", func(e *Emu) uint64 { e.crt.flushAll(); e.exitProcess(e.Arg32(0)); return 0 })
-	reg(u, "_Exit", func(e *Emu) uint64 { e.crt.flushAll(); e.exitProcess(e.Arg32(0)); return 0 })
+	reg(u, "_exit", func(e *Emu) uint64 { e.crt.flushAll(); e.shutdown(e.Arg32(0)); return 0 })
+	reg(u, "_Exit", func(e *Emu) uint64 { e.crt.flushAll(); e.shutdown(e.Arg32(0)); return 0 })
 	reg(u, "_cexit", func(e *Emu) uint64 {
 		if !e.crt.exiting {
 			e.crt.exiting = true
@@ -924,7 +922,7 @@ func init() {
 
 	// threads
 	reg(u, "_beginthreadex", func(e *Emu) uint64 {
-		t, err := e.newThread(e.Arg(2), e.Arg(3), uint64(e.Arg32(1)))
+		t, err := e.newThreadStack(e.Arg(2), e.Arg(3), e.stackReserve(uint64(e.Arg32(1)), e.Arg32(4)&stackSizeIsReservation != 0))
 		if err != nil {
 			e.crt.setErrno(eagain)
 			return 0
@@ -944,6 +942,7 @@ func init() {
 		}
 		return t.Handle
 	})
+	reg(u, "_resetstkoflw", func(e *Emu) uint64 { return b2u(e.resetStackOverflow()) })
 	reg(u, "_endthreadex", func(e *Emu) uint64 { e.exitThread(e.Arg32(0)); return 0 })
 	reg(u, "_endthread", func(e *Emu) uint64 { e.exitThread(0); return 0 })
 	reg(u, "_cwait", func(e *Emu) uint64 { e.crt.setErrno(echild()); return ^uint64(0) })

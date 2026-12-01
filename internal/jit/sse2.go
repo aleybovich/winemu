@@ -5,36 +5,40 @@ package jit
 // form of these kinds is not translated (sse2Supported: the block ends
 // before it and the Go handler runs).
 //
-// Exactness of the floating-point forms. The reference computes with the
-// host's own arithmetic (Go's a+b, float64(int64(x)), ... on this very
-// thread), i.e. with the FADD/FSUB/FMUL/FDIV/SCVTF instructions under the
-// FPCR the Go runtime runs with; generated code runs under the same FPCR
-// (never written: plan-jit.md §3.1) and uses the same instructions, so
-// every result that is not a NaN is identical bit for bit (rounding,
-// denormals, signed zeros, infinities). The reference never reads or
-// writes MXCSR for these forms. What differs between x86 and ARM is not
-// emitted:
+// Exactness of the floating-point forms (cpu/fpx.go). They are translated
+// only for the default control bits of MXCSR (round to nearest, DAZ and FTZ
+// off, all exceptions masked: fpMode, space.setFP); FPCR is the one the Go
+// runtime runs with (never written: plan-jit.md §3.1), i.e. round to
+// nearest too, so FADD/FSUB/FMUL/FDIV/SCVTF/FCVTZS give x86's result bit for
+// bit wherever it is not a NaN. The status flags:
 //
-//   - a NaN result (a NaN operand, or an invalid operation): x86's choice
-//     of the operand and its default NaN are made by the reference in Go
-//     (nanResult*). The native code tests the result (FCMP r, r) before it
-//     stores anything and leaves through the op's bail-out stub
-//     (ExitUntranslated at the op, nothing changed) when it is a NaN;
-//   - CVTTSS2SI/CVTTSD2SI of a NaN or of a value outside the destination
-//     range (x86: the integer indefinite; ARM: 0, saturation): the source
-//     is tested (FCMP s, s) and the 64-bit FCVTZS result must sign-extend
-//     from 32 bits (r32) or differ from both saturation values (r64), else
-//     the op bails out. (-2^63 itself bails out needlessly.)
+//   - IE, ZE, OE and PE are the host's: FPSR is cleared when the native code
+//     is entered and read when it returns (CallFP), and its cumulative bits
+//     IOC, DZC, OFC and IXC are ORed into MXCSR (ExecBlock, mxcsrOf). For
+//     the operations that run natively ARM raises each of them exactly when
+//     x86 raises the corresponding flag.
+//   - Whatever x86 treats differently bails out (ExitUntranslated at the op,
+//     nothing changed; the reference executes it) BEFORE the host's
+//     floating-point instruction, decided on the operands' bits alone, so
+//     that FPSR never holds a flag of an instruction that was not retired:
+//     a denormal operand (DE has no host counterpart: IDC needs FPCR.FZ),
+//     an infinity or a NaN (NaN
+//     results and their x86 payload rules, invalid operations, IE of COMIS),
+//     a zero divisor (ZE, 0/0), and a MUL or DIV whose exponents allow a
+//     tiny result (UE: ARM detects tininess before rounding, x86 after, so
+//     UFC is not used; ADD and SUB are exact when tiny). With normal or zero
+//     operands left, no NaN result exists.
+//   - CVTTSS2SI/CVTTSD2SI: a NaN, an infinity and every value whose
+//     exponent reaches the destination's width bail out the same way (x86:
+//     the integer indefinite and IE; the negative limit itself bails out
+//     needlessly); the r32 form converts to W.
 //
-// COMIS/UCOMIS (the reference's fcomi on float64 operands; a float32
-// compares like its float64 value): FCMP gives NZCV 0110 equal, 1000 less,
-// 0010 greater, 0011 unordered, so CF = LT (less or unordered), PF = VS,
-// ZF = EQ | VS; AF, SF and OF are cleared, the other bits of Flags kept,
-// and the lazy record's kind is set to LazyNone (flagsNone after the op,
-// as the multiplications do).
-//
-// FPSR's cumulative exception bits are set by the FP instructions, as Go's
-// own floating-point code sets them; nothing reads them.
+// COMIS/UCOMIS (the reference's compare; a float32 compares like its
+// float64 value): FCMP gives NZCV 0110 equal, 1000 less, 0010 greater, 0011
+// unordered, so CF = LT (less or unordered), PF = VS, ZF = EQ | VS; AF, SF
+// and OF are cleared, the other bits of Flags kept, and the lazy record's
+// kind is set to LazyNone (flagsNone after the op, as the multiplications
+// do).
 //
 // Memory forms: the EA and one inline lookup of the whole read in the
 // private load table (sz bytes, as the handler reads), every miss going to
@@ -43,7 +47,6 @@ package jit
 
 import (
 	"fmt"
-	"math"
 
 	"winemu/internal/cpu"
 	"winemu/internal/jit/a64"
@@ -67,6 +70,19 @@ func isSSE2(k cpu.OpKind) bool {
 	return false
 }
 
+// fpMode reports whether the native code of v is that of the default
+// floating-point mode only (round to nearest, no DAZ/FTZ, no status flags:
+// cpu/fpx.go). A space with a thread in the exact mode does not translate
+// these kinds (space.setFP, space.plan): their Go handlers run the exact
+// path. CVTDQ2PD (KindSseCvt) is exact and raises nothing in every mode.
+func fpMode(v cpu.OpView) bool {
+	switch v.Kind {
+	case cpu.KindSseArith, cpu.KindSseComis, cpu.KindSseCvtIF, cpu.KindSseCvtFI:
+		return true
+	}
+	return false
+}
+
 // sse2MemWidth is memWidth for the kinds of this file: the bytes read.
 func sse2MemWidth(v cpu.OpView) int {
 	if isSSE2(v.Kind) && v.Mem {
@@ -77,7 +93,22 @@ func sse2MemWidth(v cpu.OpView) int {
 
 // sse2MayBail reports whether v may leave through its bail-out stub.
 func sse2MayBail(v cpu.OpView) bool {
-	return v.Kind == cpu.KindSseArith || v.Kind == cpu.KindSseCvtFI
+	return v.Kind == cpu.KindSseArith || v.Kind == cpu.KindSseCvtFI || v.Kind == cpu.KindSseComis
+}
+
+// FPSR's cumulative exception bits and the MXCSR flags they stand for
+// (see the top of this file).
+const (
+	fpsrIOC   = 1 << 0
+	fpsrDZC   = 1 << 1
+	fpsrOFC   = 1 << 2
+	fpsrIXC   = 1 << 4
+	fpsrFlags = fpsrIOC | fpsrDZC | fpsrOFC | fpsrIXC
+)
+
+// mxcsrOf maps the FPSR bits of fpsrFlags to IE, ZE, OE and PE.
+func mxcsrOf(fpsr uintptr) uint32 {
+	return uint32(fpsr&fpsrIOC | (fpsr&(fpsrDZC|fpsrOFC|fpsrIXC))<<1)
 }
 
 // sse2Flags reports whether v writes every arithmetic flag eagerly.
@@ -141,11 +172,85 @@ func (e *emitter) sseSrc(v cpu.OpView, vw a64.VReg, slow a64.Label) error {
 	return nil
 }
 
-// bailIf branches to bail (a stop before the op at rip) when c holds.
-func (e *emitter) bailIf(c a64.Cond, rip uint64, bail a64.Label) {
-	e.a.MovImm(rT, rip)
-	e.a.STR(rT, e.off(e.l.RIP))
-	e.a.BCond(c, bail)
+// fpBits describes the scalar format of n bytes for the operand tests: the
+// general register view, the exponent field's position and width, its
+// all-ones value and the exponent bias.
+func fpBits(n uint8) (w bool, sh, ew uint, emax, bias uint64) {
+	if n == 4 {
+		return true, 23, 8, 0xFF, 127
+	}
+	return false, 52, 11, 0x7FF, 1023
+}
+
+// gw is r, or its W view for the 4-byte format.
+func gw(r a64.Reg, w bool) a64.Reg {
+	if w {
+		return r.W()
+	}
+	return r
+}
+
+// fpTail is out-of-line code of a floating-point op, entered at lab: with
+// n != 0 it goes back to the op when one of the first n operands whose bits
+// are in u is a zero, else on to out; with n == 0 it stores rip, the stop of
+// the bail-out stub out.
+type fpTail struct {
+	lab, back, out a64.Label
+	u              [2]a64.Reg
+	n              int
+	rip            uint64
+}
+
+func (e *emitter) emitFPTail(t *fpTail) {
+	a := e.a
+	a.Bind(t.lab)
+	if t.n == 0 {
+		a.MovImm(rT, t.rip)
+		a.STR(rT, e.off(e.l.RIP))
+	}
+	for _, u := range t.u[:t.n] {
+		s := gw(rT, u.Is32())
+		a.LSL(s, u, 1) // without the sign
+		a.CBZ(s, t.back)
+	}
+	a.B(t.out)
+}
+
+// fpBail returns the label to bail out of the op at rip with: out of line,
+// RIP is set and the stub bail entered.
+func (e *emitter) fpBail(rip uint64, bail a64.Label) a64.Label {
+	lab := e.a.NewLabel()
+	e.fpTails = append(e.fpTails, fpTail{lab: lab, out: bail, rip: rip})
+	return lab
+}
+
+// fpUnlessZero branches to bail when c holds, unless one of the operands in
+// us is a zero (tested out of line).
+func (e *emitter) fpUnlessZero(c a64.Cond, bail a64.Label, us ...a64.Reg) {
+	t := fpTail{lab: e.a.NewLabel(), back: e.a.NewLabel(), out: bail, n: len(us)}
+	copy(t.u[:], us)
+	e.a.BCond(c, t.lab)
+	e.a.Bind(t.back)
+	e.fpTails = append(e.fpTails, t)
+}
+
+// fpOperand loads the bits of the scalar x (n bytes) into g and its exponent
+// field minus one into t, and bails out when x is a denormal, an infinity or
+// a NaN (the field is 0 or all ones); a zero passes when zero is set, with
+// t = -1.
+func (e *emitter) fpOperand(g, t a64.Reg, x a64.VReg, n uint8, zero bool, bail a64.Label) {
+	a := e.a
+	w, sh, ew, emax, _ := fpBits(n)
+	g, t = gw(g, w), gw(t, w)
+	a.FMOVToGP(g, x)
+	a.UBFX(t, g, sh, ew)
+	a.SUBImm(t, t, 1)
+	a.CMPImm(t, emax-1)
+	if zero {
+		e.fpUnlessZero(a64.HS, bail, g)
+	} else {
+		a.BCond(a64.HS, bail)
+	}
 }
 
 // emitSSE2 emits v (a kind of this file, register or memory form); rip is
@@ -165,27 +270,39 @@ func (e *emitter) emitSSE2(v cpu.OpView, rip uint64, bail, slow a64.Label) error
 			return err
 		}
 		a.VLDR(x, e.xmm(v.R, 0))
+		bail = e.fpBail(rip, bail)
+		e.fpOperand(rA, rR, x, v.Size, true, bail)
+		e.fpOperand(rB, rCF, y, v.Size, v.Sub != 0x5E, bail) // a zero divisor: ZE or 0/0
+		w, _, _, _, bias := fpBits(v.Size)
+		ux, uy, ex, ey, t := gw(rA, w), gw(rB, w), gw(rR, w), gw(rCF, w), gw(rT, w)
 		switch v.Sub {
 		case 0x58:
 			a.FADD(x, x, y)
-		case 0x59:
-			a.FMUL(x, x, y)
 		case 0x5C:
 			a.FSUB(x, x, y)
-		case 0x5E:
+		case 0x59: // tiny only if ex + ey < bias + 1 (biased exponents; the registers hold them less one); a zero operand gives a zero
+			a.ADD(t, ex, ey)
+			a.CMPImm(t, bias)
+			e.fpUnlessZero(a64.LO, bail, ux, uy)
+			a.FMUL(x, x, y)
+		case 0x5E: // tiny only if ex + bias < ey + 2; a zero dividend gives a zero
+			a.ADDImm(t, ex, bias-2)
+			a.CMP(t, ey)
+			e.fpUnlessZero(a64.LO, bail, ux)
 			a.FDIV(x, x, y)
 		default:
 			return fmt.Errorf("jit: SSE arithmetic op %#x", v.Sub)
 		}
-		a.FCMP(x, x)
-		e.bailIf(a64.VS, rip, bail) // a NaN result: the reference's rules, in Go
-		a.VSTR(x, e.xmm(v.R, 0))    // the low 4 or 8 bytes; the rest stays
+		a.VSTR(x, e.xmm(v.R, 0)) // the low 4 or 8 bytes; the rest stays
 	case cpu.KindSseComis:
 		x, y := fv(vA, v.Size), fv(vB, v.Size)
 		if err := e.sseSrc(v, y, slow); err != nil {
 			return err
 		}
 		a.VLDR(x, e.xmm(v.R, 0))
+		bail = e.fpBail(rip, bail)
+		e.fpOperand(rA, rR, x, v.Size, true, bail) // DE; a NaN: IE for COMIS and for an SNaN
+		e.fpOperand(rB, rR, y, v.Size, true, bail)
 		a.FCMP(x, y)
 		a.CSET(rA, a64.LT) // CF: less or unordered
 		a.CSET(rB, a64.VS) // PF: unordered
@@ -228,19 +345,21 @@ func (e *emitter) emitSSE2(v cpu.OpView, rip uint64, bail, slow a64.Label) error
 		if err := e.sseSrc(v, y, slow); err != nil {
 			return err
 		}
-		a.FCMP(y, y)
-		e.bailIf(a64.VS, rip, bail) // NaN
-		a.FCVTZS(rA, y)
-		if v.Sub&2 != 0 { // r64: neither saturation value
-			a.EORShift(rB, rA, rA, a64.ASR, 63)
-			a.MovImm(rR, math.MaxInt64)
-			a.CMP(rB, rR)
-			a.BCond(a64.EQ, bail)
-		} else { // r32: the value fits in 32 bits; the upper half is zeroed
-			a.SBFX(rB, rA, 0, 32)
-			a.CMP(rB, rA)
-			a.BCond(a64.NE, bail)
-			a.MOV(rA.W(), rA.W())
+		// in range: the exponent is below the width (also no NaN, no infinity)
+		w, sh, ew, _, bias := fpBits(v.Size)
+		u, t := gw(rA, w), gw(rR, w)
+		lim := bias + 31
+		if v.Sub&2 != 0 {
+			lim = bias + 63
+		}
+		a.FMOVToGP(u, y)
+		a.UBFX(t, u, sh, ew)
+		a.CMPImm(t, lim)
+		a.BCond(a64.HS, e.fpBail(rip, bail))
+		if v.Sub&2 != 0 {
+			a.FCVTZS(rA, y)
+		} else { // the upper half is zeroed
+			a.FCVTZS(rA.W(), y)
 		}
 		e.store(v.R, rA)
 	case cpu.KindSseCvt: // CVTDQ2PD: the two low doublewords, signed (an m64 operand: 8 bytes are looked up and loaded)

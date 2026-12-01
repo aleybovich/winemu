@@ -250,7 +250,7 @@ func init() {
 		return h
 	})
 	reg(k, "CreatePipe", func(e *Emu) uint64 {
-		p := newKernelPipe(e.k)
+		p := newKernelPipe(e.k, e.Arg32(3))
 		inherit := e.saInherit(e.Arg(2))
 		r := e.handles.add(&fileObj{pipe: p, kind: filePipe})
 		w := e.handles.add(&fileObj{pipe: p, pipeW: true, kind: filePipe})

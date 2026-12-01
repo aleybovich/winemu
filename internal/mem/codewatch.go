@@ -73,6 +73,9 @@ func (m *Memory) WatchCode(a uint64) {
 	ci := a >> ChunkBits
 	m.watch[ci] |= 1 << ((a & chunkMask) / PageSize)
 	m.setW1(a, nil)
+	if p := m.paged[ci]; p != nil {
+		p.w = 0 // its stores take the slow path, at once (pchunk)
+	}
 }
 
 // noteWrite reports writes to [a, a+n) that hit watched pages.
@@ -106,6 +109,8 @@ func (m *Memory) noteWrite(a, n uint64) {
 			delete(m.watch, ci)
 			if c := m.lookup(cb); c != nil {
 				m.publishW1(cb, c)
+			} else if p := m.paged[ci]; p != nil {
+				p.w = m.fastW(cb, p.r)
 			}
 		} else {
 			m.watch[ci] = mask
@@ -124,6 +129,9 @@ func (m *Memory) noteWrite(a, n uint64) {
 func (m *Memory) DisableFastWrite() {
 	m.noFastW = true
 	clear(m.w1[:])
+	for _, p := range m.paged {
+		p.w = 0
+	}
 	m.newGen()
 }
 
@@ -153,7 +161,7 @@ func (m *Memory) Undo(j []JournalEntry) {
 // chunk) while the journal is on.
 func (m *Memory) record(a uint64, n int) {
 	old := make([]byte, n)
-	if c := m.lookup(a); c != nil {
+	if c := m.peek(a); c != nil {
 		o := a & chunkMask
 		copy(old, c[o:o+uint64(n)])
 	}

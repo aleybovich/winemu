@@ -294,7 +294,9 @@ var guestMemset = guestBlob{
 // lies in more than one 64 KiB chunk: a word across the boundary could fault
 // behind a difference, where memCmp (which reads no byte behind the first
 // difference that could fault) returns. Inside one chunk (the unit of mapping)
-// either the first byte faults or none does.
+// either the first byte faults or none does; only in a chunk with uncommitted
+// pages (mem commit state) can a word reach an uncommitted page behind a
+// difference, for a caller whose [p, p+n) is not all accessible.
 //
 //	000: 49 81 f8 00 01 00 00           cmp r8, 0x100
 //	007: 0f 87 00 00 00 00              ja thunk

@@ -202,7 +202,13 @@ shared. Anonymous pipes (`CreatePipe`, `_popen`) are kernel pipes
 CRT `_read` on an empty pipe block only the calling thread (`blockOnEmptyPipe`:
 the call is re-executed when data or EOF arrives); CRT stream reads
 (`fgets`/`fread`/`getc`/`scanf`) still block the whole process (`hostWait`),
-because those calls cannot be re-executed safely. `system`/`_popen` run
+because those calls cannot be re-executed safely. `WriteFile` and `NtWriteFile` put all
+their data into the pipe and keep only the calling thread waiting until no more
+of it than the size of the pipe is unread (`pipeWrite`; not with `PIPE_NOWAIT`,
+nor the thread that ends the process). CRT writes (`_write`, `fwrite`, `printf`,
+`fflush`, ...) do the same after the call, which returns through a builtin that
+waits (`writeWait`), as they cannot be re-executed; what winemu flushes of its own
+accord (before input, at exit) does not wait. `system`/`_popen` run
 `%COMSPEC% /c <command>` through the builtin `cmd.exe` (`cmd.go`), in-process
 too; `system`/`_pclose` block only the calling thread (the child is kept in
 `Thread.xop` across the re-execution).

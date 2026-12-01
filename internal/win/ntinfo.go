@@ -297,9 +297,10 @@ func (e *Emu) statInfo(h uint64, fo *fileObj, st os.FileInfo, name string) []byt
 func (e *Emu) pipeLocalInfo(x *npEnd, fo *fileObj) []uint32 {
 	const defQuota = 65536
 	if x == nil { // anonymous: the write end is the server's, data flows one way
-		n, closedW := 0, false
+		n, closedW, size := 0, false, defQuota
 		if fo.pipe != nil {
 			n, closedW = fo.pipe.state()
+			size = fo.pipe.size
 		}
 		state, end, avail := uint32(3), uint32(0), uint32(n)
 		if closedW {
@@ -308,7 +309,7 @@ func (e *Emu) pipeLocalInfo(x *npEnd, fo *fileObj) []uint32 {
 		if fo.pipeW {
 			end, avail = 1, 0
 		}
-		return []uint32{0, 1, 1, 1, defQuota, avail, defQuota, uint32(max(0, defQuota-n)), state, end}
+		return []uint32{0, 1, 1, 1, uint32(size), avail, uint32(size), uint32(max(0, size-n)), state, end}
 	}
 	k := x.k()
 	k.mu.Lock()

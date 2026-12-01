@@ -3,6 +3,7 @@ package win
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 
 	"winemu/internal/cpu"
@@ -15,7 +16,10 @@ type Context struct {
 	Flags uint64
 	Mxcsr uint32
 	X     [16]cpu.Vec
-	FCW   uint16
+	FPU   cpu.FPU
+
+	parts  uint32 // which of it toCPU sets (ContextFlags)
+	hasFPU bool   // with the floating point part: FPU too
 }
 
 const (
@@ -28,6 +32,13 @@ const (
 	ctxFlt      = 0x100
 	ctxXmm      = 0x1A0
 	contextAll  = 0x10001F
+
+	ctxControl        = 1
+	ctxInteger        = 2
+	ctxSegments       = 4
+	ctxFloatingPoint  = 8
+	ctxDebugRegisters = 0x10
+	ctxAMD64          = 0x100000
 
 	excNoncontinuable = 1
 	excUnwinding      = 2
@@ -43,40 +54,77 @@ const (
 	statusNoncontinuable     = 0xC0000025
 	statusInvalidDisposition = 0xC0000026
 	statusBadStack           = 0xC0000028
+	excStackOverflow         = 0xC00000FD
 )
 
 var sehDebug = os.Getenv("WINEMU_DEBUG_SEH") != ""
 
 func ctxFromCPU(c *cpu.CPU) Context {
-	x := Context{R: c.R, Rip: c.RIP, Flags: c.Flags, Mxcsr: c.MXCSR, X: c.X, FCW: c.FPU.CW}
+	x := Context{R: c.R, Rip: c.RIP, Flags: c.Flags, Mxcsr: c.MXCSR, X: c.X, FPU: c.FPU, parts: contextAll, hasFPU: true}
 	return x
 }
 
+// hasPart reports whether the ContextFlags name the part.
+func hasPart(flags, part uint32) bool { return flags&ctxAMD64 != 0 && flags&part != 0 }
+
 func (x *Context) toCPU(c *cpu.CPU) {
-	c.R = x.R
-	c.RIP = x.Rip
-	c.Flags = x.Flags&0x00244FD5 | 2 | c.Flags&0x200
-	c.MXCSR = x.Mxcsr
-	c.X = x.X
+	if hasPart(x.parts, ctxInteger) {
+		rsp := c.R[cpu.RSP]
+		c.R = x.R
+		c.R[cpu.RSP] = rsp
+	}
+	if hasPart(x.parts, ctxControl) {
+		c.R[cpu.RSP] = x.R[cpu.RSP]
+		c.RIP = x.Rip
+		c.Flags = x.Flags&0x00244FD5 | 2 | c.Flags&0x200
+	}
+	if hasPart(x.parts, ctxFloatingPoint) {
+		c.MXCSR = x.Mxcsr & 0xFFFF // the kernel drops the reserved bits
+		c.X = x.X
+		if x.hasFPU {
+			c.FPU = x.FPU
+		}
+	}
 }
 
 func (e *Emu) writeContext(a uint64, x *Context) {
+	e.Mem.Fill(a, 0, ctxSize)
+	e.Mem.W32(a+ctxFlagsOff, contextAll)
+	e.writeContextParts(a, x, contextAll)
+}
+
+// writeContextParts writes the parts of x the ContextFlags name.
+func (e *Emu) writeContextParts(a uint64, x *Context, flags uint32) {
 	m := e.Mem
-	m.Fill(a, 0, ctxSize)
-	m.W32(a+ctxFlagsOff, contextAll)
-	m.W32(a+ctxMxcsr, x.Mxcsr)
-	m.W16(a+0x38, 0x33)
-	m.W16(a+0x3A, 0x2B)
-	m.W16(a+0x3C, 0x2B)
-	m.W16(a+0x3E, 0x53)
-	m.W16(a+0x40, 0x2B)
-	m.W16(a+0x42, 0x2B)
-	m.W32(a+ctxEFlags, uint32(x.Flags))
-	for i := 0; i < 16; i++ {
-		m.W64(a+ctxRegs+uint64(8*i), x.R[i])
+	if hasPart(flags, ctxSegments) {
+		m.W16(a+0x3A, 0x2B)
+		m.W16(a+0x3C, 0x2B)
+		m.W16(a+0x3E, 0x53)
+		m.W16(a+0x40, 0x2B)
 	}
-	m.W64(a+ctxRip, x.Rip)
-	m.W16(a+ctxFlt, x.FCW)
+	if hasPart(flags, ctxControl) {
+		m.W16(a+0x38, 0x33)
+		m.W16(a+0x42, 0x2B)
+		m.W32(a+ctxEFlags, uint32(x.Flags))
+		m.W64(a+ctxRegs+8*cpu.RSP, x.R[cpu.RSP])
+		m.W64(a+ctxRip, x.Rip)
+	}
+	if hasPart(flags, ctxInteger) {
+		for i := 0; i < 16; i++ {
+			if i != cpu.RSP {
+				m.W64(a+ctxRegs+uint64(8*i), x.R[i])
+			}
+		}
+	}
+	if hasPart(flags, ctxDebugRegisters) {
+		m.Fill(a+0x48, 0, 0x30)
+	}
+	if !hasPart(flags, ctxFloatingPoint) {
+		return
+	}
+	m.W32(a+ctxMxcsr, x.Mxcsr)
+	fpu := x.FPU.Image()
+	m.Write(a+ctxFlt, fpu[:])
 	m.W32(a+ctxFlt+0x18, x.Mxcsr)
 	m.W32(a+ctxFlt+0x1C, 0xFFFF)
 	for i := 0; i < 16; i++ {
@@ -86,14 +134,18 @@ func (e *Emu) writeContext(a uint64, x *Context) {
 
 func (e *Emu) readContext(a uint64) Context {
 	m := e.Mem
-	var x Context
+	x := Context{parts: contextAll}
 	x.Mxcsr = m.R32(a + ctxMxcsr)
 	x.Flags = uint64(m.R32(a + ctxEFlags))
 	for i := 0; i < 16; i++ {
 		x.R[i] = m.R64(a + ctxRegs + uint64(8*i))
 	}
 	x.Rip = m.R64(a + ctxRip)
-	x.FCW = m.R16(a + ctxFlt)
+	if x.hasFPU = m.R32(a+ctxFlagsOff)&ctxFloatingPoint != 0; x.hasFPU {
+		var fpu [cpu.FPUImageSize]byte
+		m.Read(a+ctxFlt, fpu[:])
+		x.FPU.SetImage(&fpu)
+	}
 	for i := 0; i < 16; i++ {
 		m.Read(a+ctxXmm+uint64(16*i), x.X[i][:])
 	}
@@ -271,7 +323,7 @@ func (e *Emu) unwindFrame(typ int, x *Context) (fn, base, handler, data, frame u
 			if cf.want == x.R[cpu.RSP] {
 				x.Rip = e.Mem.R64(cf.saveSP)
 				x.R[cpu.RSP] = cf.saveSP + 8
-				return 0, 0, 0, 0, x.R[cpu.RSP], x.Rip != 0
+				return 0, 0, 0, 0, x.R[cpu.RSP], x.Rip != 0 || cf.guard != nil
 			}
 		}
 		return 0, 0, 0, 0, 0, false
@@ -307,6 +359,24 @@ type guestException struct {
 	msg    string
 }
 
+// excGuard is told of an exception that leaves a guest call; the call returns.
+type excGuard struct {
+	raised bool
+	code   uint32
+}
+
+// callGuarded is CallGuest for a function whose exceptions end there.
+func (e *Emu) callGuarded(fn uint64, args ...uint64) (uint64, excGuard) {
+	var g excGuard
+	t := e.Cur
+	saved := ctxFromCPU(t.CPU)
+	r := e.callGuest(&g, fn, args...)
+	if g.raised {
+		saved.toCPU(t.CPU)
+	}
+	return r, g
+}
+
 type activeUnwind struct{ cur Context }
 
 type activeDispatch struct {
@@ -334,12 +404,13 @@ func (e *Emu) dispatchGuest(g *guestException) {
 	t := e.Cur
 	c := t.CPU
 	m := e.Mem
-	// build records on the stack below the faulting frame
-	sp := (g.ctx.R[cpu.RSP] - 0x2000) &^ 63
+	// build records on the stack below the faulting frame: the vectored
+	// handlers must do with the 4096 bytes Go leaves below its small stacks
+	sp := (g.ctx.R[cpu.RSP] - dispatchRecords) &^ 63
+	e.checkDispatch(g, sp)
 	ctxA := sp
 	recA := sp + ctxSize + 0x10
 	ptrs := recA + 0xA0
-	disp := ptrs + 0x10
 	e.writeContext(ctxA, &g.ctx)
 	if g.recPtr != 0 {
 		buf := m.ReadBytes(g.recPtr, 0x98)
@@ -362,28 +433,39 @@ func (e *Emu) dispatchGuest(g *guestException) {
 	}
 	m.W64(ptrs, recA)
 	m.W64(ptrs+8, ctxA)
-	c.R[cpu.RSP] = sp - 0x100
+	c.R[cpu.RSP] = sp
 	e.Cur.dispatch = append(e.Cur.dispatch, activeDispatch{rec: recA, origCtx: ctxA})
 	defer func() { e.Cur.dispatch = e.Cur.dispatch[:len(e.Cur.dispatch)-1] }()
 
 	resume := func() {
+		e.callVectored(&e.continueHandlers, ptrs)
 		x := e.readContext(ctxA)
 		x.toCPU(c)
 		panic(contextRestored{})
 	}
 
 	// vectored handlers
-	for _, h := range append([]uint64{}, e.vectored...) {
-		r := e.CallGuest(h, ptrs)
-		if int32(r) == -1 {
-			resume()
-		}
+	if e.callVectored(&e.vectored, ptrs) {
+		resume()
 	}
 	// frame-based handlers
+	disp := sp - 0x60 - (ctxSize+63)&^63
+	c.R[cpu.RSP] = disp - 16
+	m.W64(disp-16, 0) // the frames of an exception in a handler end here
 	x := g.ctx
+	guard, guardFrame := (*excGuard)(nil), callFrame{}
+	for _, cf := range t.callFrames {
+		if cf.guard != nil {
+			guard, guardFrame = cf.guard, cf // the innermost one
+		}
+	}
 
-	for depth := 0; depth < 4096; depth++ {
+	for depth := 0; depth < maxFrames; depth++ {
 		pc := x.Rip
+		if guard != nil && pc == e.retThunk && x.R[cpu.RSP] == guardFrame.want {
+			guard.raised, guard.code = true, m.R32(recA)
+			e.unwindTo(guardFrame.saveSP+8, e.retThunk, recA, 0, e.unwindStart())
+		}
 		fn, base, handler, data, frame, ok := e.unwindFrame(unwFlagEHandler, &x)
 		if sehDebug {
 			e.logf("seh: pc=%#x %s fn=%#x handler=%#x frame=%#x -> caller %#x rsp=%#x", pc, e.symbolize(pc), fn, handler, frame, x.Rip, x.R[cpu.RSP])
@@ -415,9 +497,20 @@ func (e *Emu) dispatchGuest(g *guestException) {
 		case 1: // ExceptionContinueSearch
 		default:
 		}
+		x = e.readContext(uctx) // Go's handler goes on to the frames of a goroutine's caller
 	}
-	// unhandled
-	if e.unhandledFilter != 0 {
+	if guard != nil { // the frames do not lead there
+		guard.raised, guard.code = true, m.R32(recA)
+		c.R[cpu.RSP], c.RIP = guardFrame.want, e.retThunk
+		panic(contextRestored{})
+	}
+	// unhandled: at the base of a thread is the filter, which ends the
+	// process. If the frames left the thread's stack they do not lead there;
+	// the continue handlers are called then (Go reports the exception in one).
+	base := x.Rip == e.exitThunk || x.Rip == e.bootThunk || t.pool != nil
+	rsp := x.R[cpu.RSP]
+	inside := rsp >= m.R64(t.TEB+0x10) && rsp < m.R64(t.TEB+8)
+	if e.unhandledFilter != 0 && (base || inside) {
 		r := int32(e.CallGuest(e.unhandledFilter, ptrs))
 		switch r {
 		case -1:
@@ -426,8 +519,77 @@ func (e *Emu) dispatchGuest(g *guestException) {
 			e.exitProcess(m.R32(recA))
 		}
 	}
+	if !base {
+		e.callVectored(&e.continueHandlers, ptrs)
+	}
 	g.code = m.R32(recA)
 	e.fatalException(g, g.msg)
+}
+
+// callVectored calls the vectored handlers of list until one returns
+// EXCEPTION_CONTINUE_EXECUTION, and reports whether one did. Handlers removed
+// meanwhile are not called.
+func (e *Emu) callVectored(list *[]uint64, ptrs uint64) bool {
+	for _, h := range slices.Clone(*list) {
+		if slices.Contains(*list, h) && int32(e.CallGuest(h, ptrs)) == -1 {
+			return true
+		}
+	}
+	return false
+}
+
+// addVectored and removeVectored are the APIs that change such a list.
+func addVectored(list func(*Emu) *[]uint64) func(*Emu) uint64 {
+	return func(e *Emu) uint64 {
+		l, h := list(e), e.Arg(1)
+		if e.Arg32(0) != 0 {
+			*l = slices.Insert(*l, 0, h)
+		} else {
+			*l = append(*l, h)
+		}
+		return h
+	}
+}
+
+func removeVectored(list func(*Emu) *[]uint64) func(*Emu) uint64 {
+	return func(e *Emu) uint64 {
+		l := list(e)
+		i := slices.Index(*l, e.Arg(0))
+		if i < 0 {
+			return 0
+		}
+		*l = slices.Delete(*l, i, i+1)
+		return 1
+	}
+}
+
+// maxFrames bounds the frames a dispatch or an unwind walks: more than the
+// largest stack holds (a recursion that overflowed it is unwound in full).
+const maxFrames = 1 << 22
+
+// maxDispatch is how deep exceptions may nest: at a handler that always
+// raises one that is the end, as that of the stack is.
+const maxDispatch = 1000
+
+// dispatchRecords is the size of the context and the exception record, which
+// are on the stack.
+const dispatchRecords = ctxSize + 0xC0
+
+// checkDispatch ends the process if there is no stack to dispatch an
+// exception on, with the records at sp.
+func (e *Emu) checkDispatch(g *guestException, sp uint64) {
+	// below are the dispatcher context and the first handler's frame
+	const records, below = dispatchRecords + 64, 0x800
+	t, rsp := e.Cur, g.ctx.R[cpu.RSP]
+	e.stackOverflow(g, sp-below)
+	own := rsp+0x1000 >= t.StackLimit && rsp <= t.StackBase // with the page below it
+	switch {
+	case own && (sp < t.StackLimit+below || rsp < sp), len(t.dispatch) >= maxDispatch:
+		e.logf("no stack left for an exception (%s, at %#x)", excName(g.code), g.ctx.Rip)
+		e.fatalException(&guestException{code: excStackOverflow, ctx: g.ctx}, g.msg)
+	case !e.Mem.CanAccess(sp-below, below+records):
+		e.fatalException(g, g.msg)
+	}
 }
 
 func (e *Emu) fatalException(g *guestException, msg string) {
@@ -527,7 +689,7 @@ func (e *Emu) unwindTo(targetFrame, targetIP, recPtr, retval uint64, start Conte
 	st := &activeUnwind{}
 	t.unwinds = append(t.unwinds, st)
 	defer func() { t.unwinds = t.unwinds[:len(t.unwinds)-1] }()
-	for depth := 0; depth < 8192; depth++ {
+	for depth := 0; depth < maxFrames; depth++ {
 		x := cur
 		pc := cur.Rip
 		fn, base, handler, data, frame, ok := e.unwindFrame(unwFlagUHandler, &x)
@@ -567,6 +729,7 @@ func (e *Emu) unwindTo(targetFrame, targetIP, recPtr, retval uint64, start Conte
 	}
 	cur.R[cpu.RAX] = retval
 	cur.Rip = targetIP
+	cur.hasFPU = false // an unwind leaves the x87 state as it is
 	cur.toCPU(t.CPU)
 	panic(contextRestored{})
 }
@@ -647,6 +810,7 @@ func init() {
 	})
 	reg(dNt, "NtContinue", func(e *Emu) uint64 {
 		x := e.readContext(e.Arg(0))
+		x.parts = e.Mem.R32(e.Arg(0) + ctxFlagsOff)
 		x.toCPU(e.Cur.CPU)
 		panic(contextRestored{})
 	})
@@ -708,26 +872,12 @@ func init() {
 		return 0
 	})
 	reg(dK32+","+dNt, "RtlInstallFunctionTableCallback", func(e *Emu) uint64 { return 1 })
-	reg(dK32+","+dNt, "AddVectoredExceptionHandler", func(e *Emu) uint64 {
-		h := e.Arg(1)
-		if e.Arg32(0) != 0 {
-			e.vectored = append([]uint64{h}, e.vectored...)
-		} else {
-			e.vectored = append(e.vectored, h)
-		}
-		return h
-	})
-	reg(dK32+","+dNt, "AddVectoredContinueHandler", func(e *Emu) uint64 { return e.Arg(1) })
-	reg(dK32+","+dNt, "RemoveVectoredContinueHandler", func(e *Emu) uint64 { return 1 })
-	reg(dK32+","+dNt, "RemoveVectoredExceptionHandler", func(e *Emu) uint64 {
-		for i, h := range e.vectored {
-			if h == e.Arg(0) {
-				e.vectored = append(e.vectored[:i], e.vectored[i+1:]...)
-				return 1
-			}
-		}
-		return 0
-	})
+	vectored := func(e *Emu) *[]uint64 { return &e.vectored }
+	continued := func(e *Emu) *[]uint64 { return &e.continueHandlers }
+	reg(dK32+","+dNt, "AddVectoredExceptionHandler", addVectored(vectored))
+	reg(dK32+","+dNt, "RemoveVectoredExceptionHandler", removeVectored(vectored))
+	reg(dK32+","+dNt, "AddVectoredContinueHandler", addVectored(continued))
+	reg(dK32+","+dNt, "RemoveVectoredContinueHandler", removeVectored(continued))
 	reg(dK32, "SetUnhandledExceptionFilter", func(e *Emu) uint64 {
 		old := e.unhandledFilter
 		e.unhandledFilter = e.Arg(0)

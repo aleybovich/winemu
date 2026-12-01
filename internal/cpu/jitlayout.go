@@ -47,6 +47,19 @@ type JITExit struct {
 	// the probe of ret and indirect jmp/call; never written by native code.
 	IndTable uint64
 
+	// Paged holds the host addresses of the executor's probes of the
+	// paged-chunk table (internal/jit, emitPagedHelper), for loads [0] and
+	// stores [1] of up to 1, 2, 4, 8 and 16 bytes: set by Go before an
+	// entry into native code, read by the lookups' out-of-line code; never
+	// written by native code.
+	Paged [2][JITPagedClasses]uint64
+
+	// Lookup holds, in the same order, the executor's complete lookups
+	// (both entries of the slot, then the paged table; internal/jit,
+	// emitLookupHelper), which the out-of-line full path of a reused
+	// access calls; set and used like Paged.
+	Lookup [2][JITPagedClasses]uint64
+
 	// Retired is the number of guest instructions retired since entry
 	// (BlockExit.Retired); never more than the budget at entry.
 	Retired uint32
@@ -100,6 +113,10 @@ const (
 const (
 	JITChunkMask = mem.ChunkSize - 1 // offset of an address inside its chunk
 	JITCacheBits = mem.CacheBits     // slot = low JITCacheBits bits of the chunk number (mem.CacheIndex)
+
+	// JITPagedClasses is the number of access widths the paged-table
+	// probes of JITExit.Paged come in: class c serves up to 1<<c bytes.
+	JITPagedClasses = 5
 )
 
 // CPULayout gives byte offsets from the start of a CPU.
@@ -130,6 +147,7 @@ type CPULayout struct {
 	ExitLoads, ExitStores           uintptr // uint64 each (fast-path access counters)
 	ExitShared                      uintptr // uint64 (shared-table access counter)
 	ExitIndTable                    uintptr // uint64 (indirect-branch lookup table)
+	ExitPaged, ExitLookup           uintptr // [2][JITPagedClasses]uint64 each (paged-table probes, complete lookups)
 	ExitRetired, ExitOp, ExitReason uintptr // uint32 each
 
 	Size uintptr // unsafe.Sizeof(CPU{})
@@ -139,6 +157,12 @@ type CPULayout struct {
 	// LoadTable + i*CacheWays*CacheEntrySize. The shared table has one
 	// entry per slot.
 	CacheWays int
+
+	// the paged-chunk table (mem.CacheLayout.Paged: slots as LoadTable, an
+	// entry points at a page record) and the offsets in a page record of
+	// the chunk pointer and the uint16 page words for loads and stores
+	PagedTable                        uintptr
+	PagedChunk, PagedLoad, PagedStore uintptr
 }
 
 // JITLayout is the layout of CPU.
@@ -165,11 +189,15 @@ func jitLayout() CPULayout {
 		ExitBudget: ex + unsafe.Offsetof(c.JIT.Budget), ExitAux: ex + unsafe.Offsetof(c.JIT.Aux),
 		ExitLoads: ex + unsafe.Offsetof(c.JIT.Loads), ExitStores: ex + unsafe.Offsetof(c.JIT.Stores), ExitIndTable: ex + unsafe.Offsetof(c.JIT.IndTable),
 		ExitShared:  ex + unsafe.Offsetof(c.JIT.Shared),
+		ExitPaged:   ex + unsafe.Offsetof(c.JIT.Paged),
+		ExitLookup:  ex + unsafe.Offsetof(c.JIT.Lookup),
 		ExitRetired: ex + unsafe.Offsetof(c.JIT.Retired), ExitOp: ex + unsafe.Offsetof(c.JIT.Op),
 		ExitReason: ex + unsafe.Offsetof(c.JIT.Reason),
 
 		Size: unsafe.Sizeof(c),
 
 		CacheWays: mem.CacheWays,
+
+		PagedTable: mc + t.Paged, PagedChunk: t.PagedChunk, PagedLoad: t.PagedLoad, PagedStore: t.PagedStore,
 	}
 }

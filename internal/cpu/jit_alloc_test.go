@@ -132,12 +132,26 @@ func codeHash(code [][]byte) (sum string, translated, size int) {
 // registers in place, which also changes the Broken executors' code; 820,428
 // and 909,000 bytes) after every execution test passed; the comparisons below
 // pass unchanged.
+// all five re-recorded deliberately for the paged-table probe (emitPaged,
+// callPaged, emitPagedSubs, internal/jit/translate.go: out-of-line code
+// behind the second-way probe of every lookup; the inline code and the way-1
+// hit path are unchanged; 943,832 and 1,039,736 bytes) after the execution
+// tests passed; the comparisons below pass unchanged.
+// all five re-recorded for the MMX state (FPU.MM and CPU.lock move the offsets
+// of the CPU struct; the same sizes, and the earlier code with only these two
+// fields added gives the same hashes).
+// all five re-recorded deliberately for the executor's lookup helpers (the
+// paged-table probe is called through cpu.JITExit.Paged instead of emitted
+// per block, and the full path of a reused access calls the complete lookup,
+// cpu.JITExit.Lookup; internal/jit/translate.go emitWay, reuse.go emitReuse:
+// out-of-line code only, the inline code is unchanged; 874,424 and 1,006,904
+// bytes) after the execution tests passed; the comparisons below pass unchanged.
 const (
-	goldenTranslate       = "1bec811ba760fd2f6319f8874b8a3597a51739057215cc9f43cfd91f2c807e52"
-	goldenTranslateCount  = "147e1c6e725dfddec322892c36edf3aa2b91022f057a8efe43346fe931c432fd"
-	goldenTranslateFlags  = "d317aed3b28ba219025e1af05dd6dddb4b670d61c4d5e258e60c253967577d45"
-	goldenTranslateResult = "1114cd3fc9bda106368cb0e3e6497a18bd2f23c50bc207fc2a003659bb705220"
-	goldenTranslateCond   = "4c034e9dcd01a376ba24b163b428f0836ce144bfb722bacc358afe50dff8e993"
+	goldenTranslate       = "cf807a6824fca7fd27767a46a27a8ad79755cbe506614da77d02696906cadce6"
+	goldenTranslateCount  = "78124ed022b0cd088eec20f167e69287077c5acd38bfb045176add7bdf4a1f37"
+	goldenTranslateFlags  = "20f17f1c38c2f9977972b02117fdbf0df4a381aa52d67be838aded5e9ee9bcb5"
+	goldenTranslateResult = "4c648ef0ef421269683a3f18c17a4a9de4000a594983c6bd1429c3a1552a94ba"
+	goldenTranslateCond   = "d9e0130070ea9d73bbe0dcd55e9fa9b0ac2c91e800ed57928ff44d8fb0385853"
 )
 
 // Emitted bytes are identical to the recorded ones, to those of a fresh

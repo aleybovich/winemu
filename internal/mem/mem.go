@@ -3,7 +3,8 @@
 // Memory is organised in 64 KiB chunks (the Windows allocation granularity)
 // addressed through a two-level table. Chunks are created lazily on first
 // touch inside a reserved region, so large reservations cost nothing until
-// they are used.
+// they are used. A chunk with a page that is not accessible (commit.go) is
+// kept out of that table: every access to it checks its 4 KiB page.
 package mem
 
 import (
@@ -79,6 +80,10 @@ type Memory struct {
 	last    atomic.Pointer[Region] // FindRegion's last hit (any goroutine may update it)
 	hint    uint64
 
+	// materialised chunks with an inaccessible page, by chunk number: in
+	// neither l1 nor w1 (commit.go)
+	paged map[uint64]*pchunk
+
 	// shared section chunks by chunk number (see section.go)
 	shared map[uint64]*shEntry
 	shLast atomic.Pointer[shEntry] // sharedChunk's last hit (any goroutine may update it)
@@ -93,9 +98,16 @@ type Memory struct {
 	CodeWritten bool              // set by such a store; cleared by the CPU
 	Code        any               // per-address-space decoded-code cache (owned by package cpu)
 
-	// gen changes (newGen) whenever a chunk leaves l1 or w1; a Cache filled
-	// under another generation is discarded (cache.go).
+	// OnRelease is called after pages were decommitted or a region was
+	// unmapped (SetCommitted, Unmap), by whichever goroutine did it: the
+	// owner drops what its CPUs fetched from there (cpu.InvalidateCode).
+	OnRelease func()
+
+	// gen changes (newGen, evict) whenever a chunk leaves l1 or w1; a Cache
+	// filled under another generation is discarded, or loses the chunks
+	// evicted since, which ev lists by eviction count (cache.go).
 	gen atomic.Uint64
+	ev  [8]uint64
 
 	chunks, l2s atomic.Int64 // materialised private chunks, l1 second-level tables (stats.go)
 }
@@ -194,6 +206,9 @@ func (m *Memory) Unmap(base uint64) bool {
 			}
 			m.regions = append(m.regions[:i], m.regions[i+1:]...)
 			m.last.CompareAndSwap(r, nil)
+			if m.OnRelease != nil {
+				m.OnRelease()
+			}
 			return true
 		}
 	}
@@ -203,13 +218,20 @@ func (m *Memory) Unmap(base uint64) bool {
 func (m *Memory) dropChunks(base, size uint64) {
 	m.noteWrite(base, size)
 	for a := base; a < base+size; a += ChunkSize {
-		if t := m.l1[a>>32]; t != nil && t[(a>>16)&(l2Size-1)] != nil {
-			t[(a>>16)&(l2Size-1)] = nil
-			m.chunks.Add(-1)
-		}
-		m.setW1(a, nil)
+		m.dropChunk(a)
 	}
 	m.newGen()
+}
+
+// dropChunk forgets a's materialised chunk, full or paged. The caller gives
+// the Memory a new generation (a paged chunk needs none: dropPaged).
+func (m *Memory) dropChunk(a uint64) {
+	if t := m.l1[a>>32]; t != nil && t[(a>>16)&(l2Size-1)] != nil {
+		t[(a>>16)&(l2Size-1)] = nil
+		m.chunks.Add(-1)
+	}
+	m.setW1(a, nil)
+	m.dropPaged(a)
 }
 
 // Zero clears a range (used for MEM_DECOMMIT).
@@ -224,13 +246,9 @@ func (m *Memory) Zero(base, size uint64) {
 		if sc := m.sharedChunk(base); sc != nil {
 			copyInShared(sc, off, make([]byte, n))
 		} else if off == 0 && n == ChunkSize {
-			if t := m.l1[base>>32]; t != nil && t[(base>>16)&(l2Size-1)] != nil {
-				t[(base>>16)&(l2Size-1)] = nil
-				m.chunks.Add(-1)
-			}
-			m.setW1(base, nil)
+			m.dropChunk(base)
 			m.newGen()
-		} else if c := m.lookup(base); c != nil {
+		} else if c := m.peek(base); c != nil {
 			clear(c[off : off+n])
 		}
 		base += n
@@ -256,25 +274,41 @@ func (m *Memory) lookup(a uint64) *chunk {
 	return t[(a>>16)&(l2Size-1)]
 }
 
+// peek returns a's materialised private chunk, full or paged, or nil.
+func (m *Memory) peek(a uint64) *chunk {
+	if c := m.lookup(a); c != nil {
+		return c
+	}
+	if p := m.paged[a>>ChunkBits]; p != nil {
+		return p.c
+	}
+	return nil
+}
+
 // chunkFor returns the chunk for a, materialising it if a lies inside a
-// reserved region. It panics with *Fault otherwise.
+// reserved region. It panics with *Fault otherwise, also when a's page is
+// not committed; the caller's access must stay inside that page, or inside
+// the piece span returns.
 func (m *Memory) chunkFor(a uint64, write bool) *chunk {
 	if c := m.lookup(a); c != nil {
 		return c
 	}
-	if r := m.FindRegion(a); r == nil || !r.Committed(a) {
+	r := m.FindRegion(a)
+	if r == nil || !r.Committed(a) {
 		panic(&Fault{Addr: a, Write: write})
 	}
-	hi := a >> 32
-	t := m.l1[hi]
-	if t == nil {
-		t = new([l2Size]*chunk)
-		m.l1[hi] = t
-		m.l2s.Add(1)
+	if p := m.paged[a>>ChunkBits]; p != nil {
+		return p.c
+	}
+	if w := r.commitWord(a); w != fullChunk { // some page not committed: a paged chunk
+		c := new(chunk)
+		m.chunks.Add(1)
+		m.addPaged(a, c, w)
+		return c
 	}
 	c := new(chunk)
 	m.chunks.Add(1)
-	t[(a>>16)&(l2Size-1)] = c
+	m.setL1(a, c)
 	m.publishW1(a, c)
 	return c
 }
@@ -285,8 +319,24 @@ func (m *Memory) Valid(a uint64) bool {
 	return r != nil && r.Committed(a)
 }
 
-// CodeChunk is used by the CPU's instruction fetcher.
-// Code in a shared chunk is fetched without atomics.
+// span returns a's chunk (chunkFor) and how many of the n bytes at a
+// (n > 0) are an accessible piece of it: up to the end of the chunk, or of
+// the run of committed pages around a in a paged chunk.
+func (m *Memory) span(a, n uint64, write bool) (*chunk, uint64) {
+	k := min(n, ChunkSize-a&chunkMask)
+	if c := m.lookup(a); c != nil {
+		return c, k
+	}
+	c := m.chunkFor(a, write)
+	if p := m.paged[a>>ChunkBits]; p != nil {
+		k = min(k, m.FindRegion(a).pageRun(a)-a)
+	}
+	return c, k
+}
+
+// CodeChunk returns the chunk holding a (accessible, else it panics with
+// *Fault), private or shared. The other pages of the chunk need not be
+// accessible: the instruction fetchers use CodeRun.
 func (m *Memory) CodeChunk(a uint64) *[ChunkSize]byte {
 	if c := m.lookup(a); c != nil {
 		return c
@@ -295,6 +345,30 @@ func (m *Memory) CodeChunk(a uint64) *[ChunkSize]byte {
 		return c
 	}
 	return m.chunkFor(a, false)
+}
+
+// CodeRun is used by the CPU's instruction fetcher: the accessible bytes
+// around a, at most a's chunk (a run of committed pages of a paged chunk),
+// and the address of the first. Code in a shared chunk is fetched without
+// atomics.
+func (m *Memory) CodeRun(a uint64) (code []byte, base uint64) {
+	base = a &^ chunkMask
+	if c := m.lookup(a); c != nil {
+		return c[:], base
+	}
+	if c := m.sharedChunk(a); c != nil {
+		return c[:], base
+	}
+	c := m.chunkFor(a, false)
+	if p := m.paged[a>>ChunkBits]; p != nil {
+		r := m.FindRegion(a)
+		lo, hi := a&^(PageSize-1), r.pageRun(a)
+		for lo > base && r.Committed(lo-1) {
+			lo -= PageSize
+		}
+		return c[lo-base : hi-base], lo
+	}
+	return c[:], base
 }
 
 // ---------------------------------------------------------------------------
@@ -389,8 +463,7 @@ func (m *Memory) readSlow(a uint64, sz int) uint64 {
 		return v
 	}
 	o := a & chunkMask
-	if o+uint64(sz) <= ChunkSize {
-		c := m.chunkFor(a, false)
+	if c, k := m.span(a, uint64(sz), false); k == uint64(sz) {
 		switch sz {
 		case 1:
 			return uint64(c[o])
@@ -413,8 +486,8 @@ func (m *Memory) writeSlow(a uint64, sz int, v uint64) {
 	o := a & chunkMask
 	var b [8]byte
 	le.PutUint64(b[:], v)
-	if o+uint64(sz) <= ChunkSize {
-		c := m.chunkFor(a, true)
+	c, k := m.span(a, uint64(sz), true)
+	if k == uint64(sz) {
 		m.noteWrite(a, uint64(sz))
 		if m.jrn.on {
 			m.record(a, sz)
@@ -422,6 +495,8 @@ func (m *Memory) writeSlow(a uint64, sz int, v uint64) {
 		copy(c[o:], b[:sz])
 		return
 	}
+	// across a chunk end or a page of a paged chunk: Write stores nothing
+	// unless the rest is accessible too
 	m.Write(a, b[:sz])
 }
 
@@ -436,15 +511,25 @@ func (m *Memory) Read(a uint64, dst []byte) {
 			a += uint64(n)
 			continue
 		}
-		c := m.chunkFor(a, false)
+		c, k := m.span(a, uint64(len(dst)), false)
 		o := a & chunkMask
-		n := copy(dst, c[o:])
+		n := copy(dst, c[o:o+k])
 		dst = dst[n:]
 		a += uint64(n)
 	}
 }
 
+// Write stores src at a, piece by piece: the bytes before an inaccessible
+// page are stored before it panics with *Fault (as a string instruction).
+// A store of at most 16 bytes (one instruction's operand) stores nothing
+// then; an instruction that stores more, or in several pieces, calls
+// ProbeWrite first.
 func (m *Memory) Write(a uint64, src []byte) {
+	if n := uint64(len(src)); n <= 16 && (a&(PageSize-1))+n > PageSize {
+		if end := m.accessibleEnd(a, a+n); end != a+n && a+n > a {
+			panic(&Fault{Addr: end, Write: true})
+		}
+	}
 	for len(src) > 0 {
 		if sc := m.sharedChunk(a); sc != nil {
 			n := copyInShared(sc, a&chunkMask, src)
@@ -452,16 +537,16 @@ func (m *Memory) Write(a uint64, src []byte) {
 			a += uint64(n)
 			continue
 		}
-		c := m.chunkFor(a, true)
+		c, k := m.span(a, uint64(len(src)), true)
 		o := a & chunkMask
-		n := min(len(src), ChunkSize-int(o))
-		m.noteWrite(a, uint64(n))
+		n := int(k)
+		m.noteWrite(a, k)
 		if m.jrn.on {
 			m.record(a, n)
 		}
-		copy(c[o:], src)
+		copy(c[o:], src[:n])
 		src = src[n:]
-		a += uint64(n)
+		a += k
 	}
 }
 
@@ -489,7 +574,7 @@ func (m *Memory) Fill(a uint64, v byte, n uint64) {
 			n -= k
 			continue
 		}
-		c := m.chunkFor(a, true)
+		c, k := m.span(a, k, true)
 		m.noteWrite(a, k)
 		if m.jrn.on {
 			m.record(a, int(k))
@@ -555,7 +640,8 @@ func (m *Memory) CStrBytes(a uint64) []byte {
 			s = make([]byte, ChunkSize-o)
 			copyOutShared(s, sc, o)
 		} else {
-			s = m.chunkFor(a, false)[o:]
+			c, k := m.span(a, ChunkSize, false)
+			s = c[o : o+k]
 		}
 		for i, b := range s {
 			if b == 0 {

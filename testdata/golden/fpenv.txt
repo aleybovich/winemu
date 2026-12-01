@@ -1,0 +1,51 @@
+start 1f80
+mode 0: 3fd5555555555555 bfd5555555555555 2 -2 -1 1 flags 20
+mode 1: 3fd5555555555555 bfd5555555555556 2 -2 -1 0 flags 20
+mode 2: 3fd5555555555556 bfd5555555555555 2 -2 -1 1 flags 20
+mode 3: 3fd5555555555555 bfd5555555555555 2 -2 -1 0 flags 20
+exact                  4008000000000000 flags 00
+inexact                3fd5555555555555 flags 20
+1/0                    7ff0000000000000 flags 04
+0/0                    fff8000000000000 flags 01
+inf-inf                fff8000000000000 flags 01
+overflow               7ff0000000000000 flags 28
+underflow              0000000000000000 flags 30
+denormal operand       3ff0000000000000 flags 22
+denormal/0             7ff0000000000000 flags 04
+exact denormal         0008000000000000 flags 00
+snan                   7ff8000000000003 flags 01
+min qnan               3ff0000000000000 flags 01
+min denormal           000fffffffffffff flags 02
+denormal==0            0000000000000000 flags 02
+packed                 3fd5555555555555 flags 24
+FTZ                    0000000000000000 flags 30
+DAZ add                0000000000000000 flags 00
+DAZ min                0000000000000000 flags 00
+DAZ denormal==0        ffffffffffffffff flags 00
+DAZ 1/denormal         7ff0000000000000 flags 04
+divide by zero         code c000008e params 2 at fault 1d84, result 7ff0000000000000 flags 04
+invalid                code c0000090 params 2 at fault 1f01, result fff8000000000000 flags 01
+denormal               code c000008d params 2 at fault 1e82, result 3ff0000000000000 flags 22
+overflow               code c0000091 params 2 at fault 1ba8, result 7ff0000000000000 flags 28
+underflow              code c0000093 params 2 at fault 17b0, result 0000000000000000 flags 30
+exact denormal         code c0000093 params 2 at fault 1790, result 0008000000000000 flags 10
+inexact                code c000008f params 2 at fault 0fa0, result 3fd5555555555555 flags 20
+packed                 code c000008e params 2 at fault 1d84, result 3fd5555555555555 flags 24
+no exception           code 00000000 params 0 at fault 1d84, result 4008000000000000 flags 00
+pending flag: code 00000000 1d84
+reserved bit: code c0000005 params 2 ffffffffffffffff, 1f80
+fxsave: 1fa0 mask ffff
+fetestexcept 01 round 0
+FE_UPWARD 3fd5555555555556 200
+_controlfp 8001f
+_RC_UP 8021f 3fd5555555555556 5fa0
+_DN_FLUSH 108021f dfe0
+_statusfp 00005 _clearfp 00005 00000
+feraiseexcept, masked: 0 code 00000000 status 0001f
+feraiseexcept, unmasked: 0 code c000008e at fault 1d84, 1fa4
+feupdateenv, unmasked: 0 code c000008e at fault 1d84, 1fa4
+thread mode 0: start 1f80 sum 4024f62202468754 end 1fa0
+thread mode 1: start 1f80 sum 4024f622024662cb end 3fa0
+thread mode 2: start 1f80 sum 4024f6220246ad96 end 5fa0
+thread mode 3: start 1f80 sum 4024f622024662cb end 7fa0
+main 1f80

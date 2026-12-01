@@ -543,14 +543,13 @@ func TestHostReadTakesNoMore(t *testing.T) {
 // does.)
 func (h *testEmu) guestThread(name string, args ...uint64) (th, res uint64) {
 	h.t.Helper()
+	return h.guestThreadAt(procAddr(h, dK32, name), args...)
+}
+
+// guestThreadAt is guestThread for the function fn.
+func (h *testEmu) guestThreadAt(fn uint64, args ...uint64) (th, res uint64) {
+	h.t.Helper()
 	imm := func(op string, v uint64) []byte { return binary.LittleEndian.AppendUint64([]byte(op), v) }
-	addr := func(name string) uint64 {
-		a, ok := h.E.GetExport(h.k32(), name, 0, false)
-		if !ok {
-			h.t.Fatalf("%s missing", name)
-		}
-		return a
-	}
 	res = h.alloc(16)
 	code := []byte{0x48, 0x83, 0xEC, 0x58} // sub rsp, 58h
 	for i, v := range args {
@@ -561,9 +560,9 @@ func (h *testEmu) guestThread(name string, args ...uint64) (th, res uint64) {
 		}
 	}
 	store := func(a uint64) { code = append(append(code, imm("\x48\xB9", a)...), 0x48, 0x89, 0x01) } // mov [a], rax
-	code = append(append(code, imm("\x48\xB8", addr(name))...), 0xFF, 0xD0)
+	code = append(append(code, imm("\x48\xB8", fn)...), 0xFF, 0xD0)
 	store(res)
-	code = append(append(code, imm("\x48\xB8", addr("GetLastError"))...), 0xFF, 0xD0)
+	code = append(append(code, imm("\x48\xB8", procAddr(h, dK32, "GetLastError"))...), 0xFF, 0xD0)
 	store(res + 8)
 	code = append(code, 0x48, 0x83, 0xC4, 0x58, 0xC3)
 	p := h.call(dK32, "VirtualAlloc", 0, 0x1000, 0x3000, 0x40)

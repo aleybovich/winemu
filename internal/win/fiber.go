@@ -78,11 +78,7 @@ func (e *Emu) createFiber(reserve uint64, flags uint32, start, param uint64) uin
 	if flags&^fiberFlagFloatSwap != 0 {
 		return e.fail(errInvalidParameter)
 	}
-	if reserve == 0 {
-		reserve = 1 << 20
-	}
-	reserve = (reserve + 0xFFFF) &^ 0xFFFF
-	r, err := e.Mem.Alloc(reserve, 0x04, 0x20000, "fiber stack") // PAGE_READWRITE, MEM_PRIVATE
+	r, limit, err := e.allocStack(reserve, e.Cur.stackGuarantee, "fiber stack")
 	if err != nil {
 		return e.fail(errNotEnoughMemory)
 	}
@@ -91,7 +87,7 @@ func (e *Emu) createFiber(reserve uint64, flags uint32, start, param uint64) uin
 	top := r.Base + r.Size
 	m.W64(f, param)
 	m.W64(f+0x10, top)
-	m.W64(f+0x18, r.Base)
+	m.W64(f+0x18, limit)
 	m.W64(f+0x20, r.Base)
 	fresh := cpu.New(e.Mem)
 	regs := saveRegs(fresh)
@@ -135,7 +131,7 @@ func (e *Emu) deleteFiber(f uint64) {
 	if f == e.Mem.R64(e.Cur.TEB+tebFiberData) {
 		// the running fiber deletes itself: its thread exits
 		if e.Cur == e.threads[0] {
-			e.exitProcess(1)
+			e.shutdown(1)
 		}
 		e.exitThread(1)
 	}
@@ -164,9 +160,15 @@ func init() {
 		return 1
 	})
 	reg(k, "IsThreadAFiber", func(e *Emu) uint64 { return b2u(e.isFiberThread()) })
-	reg(k, "CreateFiber", func(e *Emu) uint64 { return e.createFiber(e.Arg(0), 0, e.Arg(1), e.Arg(2)) })
-	reg(k, "CreateFiberEx", func(e *Emu) uint64 {
-		return e.createFiber(max(e.Arg(0), e.Arg(1)), e.Arg32(2), e.Arg(3), e.Arg(4))
+	reg(k, "CreateFiber", func(e *Emu) uint64 {
+		return e.createFiber(e.stackReserve(e.Arg(0), false), 0, e.Arg(1), e.Arg(2))
+	})
+	reg(k, "CreateFiberEx", func(e *Emu) uint64 { // (commit, reserve, flags, start, param)
+		reserve := e.stackReserve(e.Arg(1), true)
+		if e.Arg(1) == 0 {
+			reserve = e.stackReserve(e.Arg(0), false)
+		}
+		return e.createFiber(reserve, e.Arg32(2), e.Arg(3), e.Arg(4))
 	})
 	reg(k, "SwitchToFiber", func(e *Emu) uint64 { e.switchToFiber(e.Arg(0)); return 0 })
 	reg(k, "DeleteFiber", func(e *Emu) uint64 { e.deleteFiber(e.Arg(0)); return 0 })

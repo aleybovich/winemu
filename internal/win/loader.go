@@ -2,9 +2,11 @@ package win
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"winemu/internal/mem"
@@ -42,11 +44,17 @@ type Module struct {
 
 	pdata, pdataSize uint64
 
-	deps       []*Module // imported modules
-	initDone   bool
+	deps       []*Module // modules imported from or forwarded to
+	resolved   bool      // the imports are resolved (or being resolved)
+	initing    bool      // initModule is at work
+	attaching  bool      // in the DLL_PROCESS_ATTACH call
+	initDone   bool      // attached
+	fwdNew     bool      // deps has new modules (forwarders) to initialise
 	noThreadCB bool
-	refs       int
-	loadOrder  int
+	static     bool // loaded with the program
+	flat       bool // a data file: has the layout of the file
+	pinned     bool
+	refs       int // of LoadLibrary and GetModuleHandleEx
 	ldrEntry   uint64
 }
 
@@ -162,7 +170,7 @@ func normDLL(name string) string {
 }
 
 // LoadDLL loads (or returns an already loaded) module by name.
-func (e *Emu) LoadDLL(name string) (*Module, error) { return e.loadDLL(name, nil) }
+func (e *Emu) LoadDLL(name string) (*Module, error) { return e.loadDLL(name, nil, loadFull) }
 
 // ---------------------------------------------------------------------------
 // builtin images
@@ -315,7 +323,6 @@ func (e *Emu) makeBuiltin(name string, t *apiTable, apiset bool) *Module {
 }
 
 func (e *Emu) registerModule(m *Module) {
-	m.loadOrder = len(e.modules)
 	e.modules = append(e.modules, m)
 	if key := lower(m.Name); e.modByName[key] == nil { // found by base name: the first one
 		e.modByName[key] = m
@@ -369,12 +376,20 @@ func (e *Emu) GetExport(m *Module, name string, ord uint32, byOrd bool) (uint64,
 			dm, err := e.LoadDLL(fwd[:i])
 			if err == nil {
 				fn := fwd[i+1:]
+				var o uint32
 				if strings.HasPrefix(fn, "#") {
-					var o uint32
 					fmt.Sscanf(fn[1:], "%d", &o)
-					return e.GetExport(dm, "", o, true)
+					a, ok = e.GetExport(dm, "", o, true)
+				} else {
+					a, ok = e.GetExport(dm, fn, 0, false)
 				}
-				return e.GetExport(dm, fn, 0, false)
+				if ok && dm.Native { // it stays loaded as long as m
+					if !slices.Contains(m.deps, dm) {
+						m.deps = append(m.deps, dm)
+					}
+					m.fwdNew = m.fwdNew || !dm.initDone || dm.fwdNew
+				}
+				return a, ok
 			}
 		}
 	}
@@ -422,30 +437,86 @@ func (e *Emu) unimplemented(dll, name string) uint64 {
 
 var le = binary.LittleEndian
 
-func (e *Emu) loadNativeFile(hostPath string) (*Module, error) {
+// loadMode says what a load does with a native DLL that is not loaded yet.
+type loadMode int
+
+const (
+	loadFull      loadMode = iota
+	loadNoResolve          // maps the image, leaves its imports alone
+	loadData               // only maps the file, not as a module
+	loadImageRes           // only maps the image, not as a module
+)
+
+// loadNativeFile loads a DLL file. A DLL whose imports fail is left
+// unresolved, for the caller of the whole load to drop (unloadUnused).
+func (e *Emu) loadNativeFile(hostPath string, mode loadMode) (*Module, error) {
 	data, err := os.ReadFile(hostPath)
 	if err != nil {
 		return nil, err
 	}
-	n, ntls := len(e.modules), len(e.tlsModules)
-	m, err := e.loadNative(hostPath, e.fs.toWin(hostPath), data)
+	m, err := e.mapNative(hostPath, e.fs.toWin(hostPath), data, mode)
+	if err == nil && mode == loadFull {
+		err = e.resolveModule(m)
+	}
 	if err != nil {
-		e.dropModules(n, ntls)
 		return nil, fmt.Errorf("%s: %w", filepath.Base(hostPath), err)
 	}
 	return m, nil
 }
 
 func (e *Emu) loadNative(hostPath, winPath string, data []byte) (*Module, error) {
+	m, err := e.mapNative(hostPath, winPath, data, loadFull)
+	if err != nil {
+		return nil, err
+	}
+	return m, e.resolveModule(m)
+}
+
+// checkSections reports an image with headers or sections that do not lie in it.
+func checkSections(f *pe.File) error {
+	size := (uint64(f.SizeOfImage) + 0xFFF) &^ 0xFFF
+	bad := size == 0 || uint64(f.SizeOfHeaders) > size
+	for _, s := range f.Sections {
+		n := s.RawSize
+		if s.VirtualSize != 0 {
+			n = min(n, s.VirtualSize)
+		}
+		bad = bad || n != 0 && s.RawOffset != 0 && uint64(s.VirtualAddress)+uint64(n) > size
+	}
+	if bad {
+		return errors.New("headers or sections outside the image")
+	}
+	return nil
+}
+
+// mapNative maps an image; except for loadData and loadImageRes it registers
+// the module.
+func (e *Emu) mapNative(hostPath, winPath string, data []byte, mode loadMode) (*Module, error) {
 	name := filepath.Base(hostPath)
-	f, err := pe.Parse(data)
+	if mode == loadData && len(data) == 0 { // an empty file cannot be mapped
+		return nil, &dllError{errFileInvalid, errors.New("empty file")}
+	}
+	parse := pe.Parse
+	if mode >= loadData {
+		parse = pe.ParseAny
+	}
+	f, err := parse(data)
 	if err != nil {
 		return nil, &dllError{193, err} // ERROR_BAD_EXE_FORMAT
 	}
 	size := uint64(f.SizeOfImage)
+	if mode == loadData {
+		size = uint64(len(data))
+	} else if err := checkSections(f); err != nil {
+		return nil, &dllError{193, err}
+	}
 	base := f.ImageBase
 	var r *mem.Region
-	if base != 0 && e.Mem.IsFree(base, (size+0xFFFF)&^0xFFFF) {
+	if mode >= loadData { // leaves the image base to a real load
+		if r, err = e.Mem.Alloc(size, mem.PageReadOnly, mem.MemImage, name); err != nil {
+			return nil, err
+		}
+	} else if base != 0 && e.Mem.IsFree(base, (size+0xFFFF)&^0xFFFF) {
 		r, err = e.Mem.Map(base, size, mem.PageExecuteReadWrite, mem.MemImage, name)
 	}
 	if r == nil {
@@ -463,6 +534,12 @@ func (e *Emu) loadNative(hostPath, winPath string, data []byte) (*Module, error)
 	}
 	m := &Module{Name: name, HostPath: hostPath, WinPath: winPath, Base: r.Base, Size: r.Size, Native: true, PE: f,
 		exports: map[string]uint64{}, ordinals: map[uint32]uint64{}, forward: map[string]string{}, ordFwd: map[uint32]string{}}
+	if mode == loadData {
+		m.flat = true
+		e.Mem.Write(m.Base, data)
+		e.ldr.data = append(e.ldr.data, m)
+		return m, nil
+	}
 	// headers
 	hs := uint64(f.SizeOfHeaders)
 	if hs > uint64(len(data)) {
@@ -485,6 +562,10 @@ func (e *Emu) loadNative(hostPath, winPath string, data []byte) (*Module, error)
 			e.Mem.Write(m.Base+uint64(s.VirtualAddress), data[s.RawOffset:end])
 		}
 	}
+	if mode == loadImageRes {
+		e.ldr.data = append(e.ldr.data, m)
+		return m, nil
+	}
 	if delta := m.Base - f.ImageBase; delta != 0 {
 		e.relocate(m, delta)
 		// patch ImageBase in the mapped header
@@ -499,11 +580,42 @@ func (e *Emu) loadNative(hostPath, winPath string, data []byte) (*Module, error)
 	}
 	e.parseExports(m)
 	e.registerModule(m)
+	return m, nil
+}
+
+// resolveUndo is a module resolved in the load in progress, and what its deps
+// were.
+type resolveUndo struct {
+	m    *Module
+	deps []*Module
+}
+
+// resolveModule resolves the imports of m, loading what it needs, and sets
+// up its static TLS.
+func (e *Emu) resolveModule(m *Module) error {
+	if !m.Native || m.resolved {
+		return nil
+	}
+	m.resolved = true // for circular imports
+	done, n := false, len(e.ldr.resolving)
+	e.ldr.resolving = append(e.ldr.resolving, resolveUndo{m, m.deps})
+	defer func() {
+		if !done { // nor can those rely on m that have been resolved meanwhile
+			for _, u := range e.ldr.resolving[n:] {
+				u.m.resolved, u.m.deps = false, u.deps
+				e.freeTLS(u.m)
+			}
+		}
+		if !done || n == 0 {
+			e.ldr.resolving = e.ldr.resolving[:n]
+		}
+	}()
 	if err := e.resolveImports(m); err != nil {
-		return nil, err
+		return err
 	}
 	e.setupTLS(m)
-	return m, nil
+	done = true
+	return nil
 }
 
 func (e *Emu) relocate(m *Module, delta uint64) {
@@ -589,7 +701,9 @@ func (e *Emu) resolveImports(m *Module) error {
 		if err != nil {
 			return err
 		}
-		m.deps = append(m.deps, dm)
+		if !slices.Contains(m.deps, dm) {
+			m.deps = append(m.deps, dm)
+		}
 		if ilt == 0 {
 			ilt = iat
 		}
@@ -628,8 +742,13 @@ func (e *Emu) setupTLS(m *Module) {
 	m.tlsIndexPtr = e.Mem.R64(td + 16)
 	m.tlsCallback = e.Mem.R64(td + 24)
 	m.tlsZero = uint64(e.Mem.R32(td + 32))
-	m.tlsIndex = len(e.tlsModules)
-	e.tlsModules = append(e.tlsModules, m)
+	if i := slices.Index(e.tlsModules, nil); i >= 0 { // of an unloaded DLL
+		m.tlsIndex = i
+		e.tlsModules[i] = m
+	} else {
+		m.tlsIndex = len(e.tlsModules)
+		e.tlsModules = append(e.tlsModules, m)
+	}
 	if m.tlsIndexPtr != 0 {
 		e.Mem.W32(m.tlsIndexPtr, uint32(m.tlsIndex))
 	}
@@ -660,7 +779,7 @@ func (e *Emu) allocThreadTLS(t *Thread) {
 	}
 	for i, m := range e.tlsModules {
 		slot := newArr + 8*uint64(i)
-		if e.Mem.R64(slot) != 0 {
+		if m == nil || e.Mem.R64(slot) != 0 {
 			continue
 		}
 		tsize := m.tlsEnd - m.tlsStart
@@ -683,8 +802,17 @@ func (e *Emu) callTLSCallbacks(m *Module, reason uint64) {
 		if cb == 0 {
 			break
 		}
-		e.CallGuest(cb, m.Base, reason, 0)
+		if m == e.exe && reason != dllProcessDetach {
+			e.CallGuest(cb, m.Base, reason, 0)
+		} else if _, g := e.callGuarded(cb, m.Base, reason, 0); g.raised {
+			e.dllException(m, g)
+			break
+		}
 	}
+}
+
+func (e *Emu) dllException(m *Module, g excGuard) {
+	e.warnOnce("dllexc"+m.Name, "%s: exception %#08x (%s) in DllMain or a TLS callback", m.Name, g.code, excName(g.code))
 }
 
 const (
@@ -694,43 +822,90 @@ const (
 	dllThreadDetach  = 3
 )
 
-// initModule runs TLS callbacks and DllMain for a native DLL (deps first).
-func (e *Emu) initModule(m *Module) error {
-	if m.initDone || !m.Native {
+// callDllMain calls the TLS callbacks and the entry point of a native DLL.
+// The error of an attach call that fails has the code for LoadLibrary.
+func (e *Emu) callDllMain(m *Module, reason, reserved uint64) error {
+	e.callTLSCallbacks(m, reason)
+	if m.Entry == 0 || !m.PE.IsDLL() {
 		return nil
 	}
-	m.initDone = true
-	for _, dm := range m.deps {
-		if err := e.initModule(dm); err != nil {
-			return err
-		}
+	r, g := e.callGuarded(m.Entry, m.Base, reason, reserved)
+	if g.raised {
+		e.dllException(m, g)
+		return &dllError{ntToWin(g.code), fmt.Errorf("exception %#08x in DllMain of %s", g.code, m.Name)}
+	}
+	if uint32(r) == 0 {
+		return &dllError{errDLLInitFailed, fmt.Errorf("DllMain of %s failed", m.Name)}
+	}
+	return nil
+}
+
+// initModule attaches a native DLL, deps first. When it or one of them fails
+// nothing is undone here (but the failing one gets its detach call).
+func (e *Emu) initModule(m *Module) error {
+	if !m.Native || m.initing || m.initDone && !m.fwdNew {
+		return nil
+	}
+	m.initing = true
+	defer func() { m.initing = false }()
+	if err := e.initDeps(m); err != nil || m.initDone {
+		return err
 	}
 	if m == e.exe {
+		m.initDone = true
 		return nil
 	}
-	e.callTLSCallbacks(m, dllProcessAttach)
-	if m.Entry != 0 && m.PE.IsDLL() {
-		r := e.CallGuest(m.Entry, m.Base, dllProcessAttach, 0)
-		if uint32(r) == 0 {
-			return fmt.Errorf("DllMain of %s failed", m.Name)
+	if err := e.attachModule(m); err != nil {
+		e.callDllMain(m, dllProcessDetach, 0)
+		return err
+	}
+	m.initDone = true
+	e.ldr.initOrder = append(e.ldr.initOrder, m)
+	return nil
+}
+
+func (e *Emu) attachModule(m *Module) error {
+	m.attaching = true
+	defer func() { m.attaching = false }()
+	return e.callDllMain(m, dllProcessAttach, b2u(m.static))
+}
+
+func (e *Emu) initDeps(m *Module) error {
+	m.fwdNew = false
+	for i := 0; i < len(m.deps); i++ {
+		dm := m.deps[i]
+		if err := e.initModule(dm); err != nil {
+			m.fwdNew = true
+			if (m.initDone || m.attaching) && !dm.initDone { // m goes on without it
+				m.deps = slices.DeleteFunc(m.deps, func(x *Module) bool { return x == dm })
+			}
+			return err
 		}
 	}
 	return nil
 }
 
-func (e *Emu) threadAttach(t *Thread) {
+// threadAttach prepares a new thread; false: it has to wait for the loader
+// lock first.
+func (e *Emu) threadAttach(t *Thread) bool {
+	if t.kernel {
+		return true
+	}
+	if !e.ldrEnter() {
+		return false
+	}
+	defer e.ldrLeave(t)
 	e.allocThreadTLS(t)
-	for _, m := range e.modules {
-		if !m.Native || !m.initDone || m.noThreadCB {
-			continue
-		}
-		e.callTLSCallbacks(m, dllThreadAttach)
-		if m.Entry != 0 && m.PE.IsDLL() {
-			e.CallGuest(m.Entry, m.Base, dllThreadAttach, 0)
+	for _, m := range slices.Clone(e.ldr.initOrder) {
+		if m.wantsThreadCB() {
+			e.callDllMain(m, dllThreadAttach, 0)
 		}
 	}
+	e.exeThreadCB(dllThreadAttach)
+	return true
 }
 
+// threadDetach is the end of a thread that holds the loader lock.
 func (e *Emu) threadDetach(t *Thread) {
 	// best effort, but a process exit requested meanwhile (by a callback, or
 	// by another thread scheduled during it) must still end the process
@@ -741,15 +916,26 @@ func (e *Emu) threadDetach(t *Thread) {
 			}
 		}
 	}()
-	for i := len(e.modules) - 1; i >= 0; i-- {
-		m := e.modules[i]
-		if !m.Native || !m.initDone || m.noThreadCB {
-			continue
-		}
-		e.callTLSCallbacks(m, dllThreadDetach)
-		if m.Entry != 0 && m.PE.IsDLL() {
-			e.CallGuest(m.Entry, m.Base, dllThreadDetach, 0)
+	e.detachThread(t)
+	e.flsThreadExit(t)
+}
+
+func (e *Emu) detachThread(t *Thread) {
+	defer e.ldrLeave(t)
+	for _, m := range slices.Backward(slices.Clone(e.ldr.initOrder)) {
+		if m.wantsThreadCB() {
+			e.callDllMain(m, dllThreadDetach, 0)
 		}
 	}
-	e.flsThreadExit(t)
+	e.exeThreadCB(dllThreadDetach)
+}
+
+// wantsThreadCB reports whether m gets DLL_THREAD_ATTACH and _DETACH.
+func (m *Module) wantsThreadCB() bool { return m.initDone && !m.noThreadCB }
+
+// exeThreadCB calls the TLS callbacks of the program, always after the DLLs.
+func (e *Emu) exeThreadCB(reason uint64) {
+	if e.exe != nil && e.exe.wantsThreadCB() {
+		e.callTLSCallbacks(e.exe, reason)
+	}
 }

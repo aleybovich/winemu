@@ -74,11 +74,12 @@ func (m *Module) winPath() string {
 	return `C:\windows\system32\` + m.Name
 }
 
-// threadsOf lists p's live threads.
+// threadsOf lists p's live threads: of a process that ends, the one that
+// ends it.
 func (e *Emu) threadsOf(p *Process) (out []threadInfo) {
 	e.withProcess(p, func(c *Emu) {
 		for _, t := range c.threads {
-			if !t.exited {
+			if x := c.ldr.exitThread; !t.exited && (x == nil || x == t) {
 				out = append(out, threadInfo{t.ID, p.pid})
 			}
 		}

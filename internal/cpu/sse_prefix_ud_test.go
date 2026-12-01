@@ -5,7 +5,7 @@ package cpu_test
 // none/66/F3/F2 (F3 and F2 win over 66). 0F E6 without a prefix zeroed its
 // destination in the reference, and other opcodes ran a prefix that makes no
 // instruction as one that does (F3 0F 28 as MOVAPS, 66 0F 52 as a square
-// root, the unprefixed MMX form of PXOR on the XMM registers, ...). Every such
+// root, ...). Every such
 // encoding is #UD in every engine, and the valid prefixes of the same opcode
 // execute as before.
 
@@ -48,24 +48,24 @@ var pfxForms = []pfxForm{
 	{"orps", "0f 56 c1", []string{"f3", "f2"}, []string{"", "66"}},
 	{"xorps", "0f 57 c1", []string{"f3", "f2"}, []string{"", "66"}},
 	{"xorps m", "0f 57 03", []string{"f3", "f2"}, []string{"", "66"}},
-	{"movdqa", "0f 6f c1", []string{"", "f2"}, []string{"66", "f3"}},
-	{"movdqa store", "0f 7f c1", []string{"", "f2"}, []string{"66", "f3"}},
+	{"movdqa", "0f 6f c1", []string{"f2"}, []string{"", "66", "f3"}},
+	{"movdqa store", "0f 7f c1", []string{"f2"}, []string{"", "66", "f3"}},
 	// EMMS has no ModRM byte: the MOV EAX, 7 after it is the next instruction
 	{"emms", "0f 77 b8 07 00 00 00", []string{"66", "f3", "f2"}, []string{""}},
 	{"haddpd", "0f 7c c1", []string{"", "f3"}, []string{"66", "f2"}},
 	{"hsubpd", "0f 7d c1", []string{"", "f3"}, []string{"66", "f2"}},
-	{"pinsrw", "0f c4 c1 03", []string{"", "f3", "f2"}, []string{"66"}},
-	{"pextrw", "0f c5 c1 03", []string{"", "f3", "f2"}, []string{"66"}},
+	{"pinsrw", "0f c4 c1 03", []string{"f3", "f2"}, []string{"", "66"}},
+	{"pextrw", "0f c5 c1 03", []string{"f3", "f2"}, []string{"", "66"}},
 	{"shufps", "0f c6 c1 1b", []string{"f3", "f2"}, []string{"", "66"}},
 	{"addsubpd", "0f d0 c1", []string{"", "f3"}, []string{"66", "f2"}},
-	{"movq xmm, xmm", "0f d6 c1", []string{"", "f3", "f2"}, []string{"66"}},
+	{"movq xmm, xmm", "0f d6 c1", []string{""}, []string{"66", "f3", "f2"}},
 	{"movq m64, xmm", "0f d6 03", []string{"", "f3", "f2"}, []string{"66"}},
-	{"pand", "0f db c1", []string{"", "f3", "f2"}, []string{"66"}},
-	{"pandn", "0f df c1", []string{"", "f3", "f2"}, []string{"66"}},
-	{"por", "0f eb c1", []string{"", "f3", "f2"}, []string{"66"}},
-	{"pxor", "0f ef c1", []string{"", "f3", "f2"}, []string{"66"}},
-	{"pxor m", "0f ef 03", []string{"", "f3", "f2"}, []string{"66"}},
-	{"movntdq", "0f e7 03", []string{"", "f3", "f2"}, []string{"66"}},
+	{"pand", "0f db c1", []string{"f3", "f2"}, []string{"", "66"}},
+	{"pandn", "0f df c1", []string{"f3", "f2"}, []string{"", "66"}},
+	{"por", "0f eb c1", []string{"f3", "f2"}, []string{"", "66"}},
+	{"pxor", "0f ef c1", []string{"f3", "f2"}, []string{"", "66"}},
+	{"pxor m", "0f ef 03", []string{"f3", "f2"}, []string{"", "66"}},
+	{"movntdq", "0f e7 03", []string{"f3", "f2"}, []string{"", "66"}},
 	{"lddqu", "0f f0 03", []string{"", "66", "f3"}, []string{"f2", "66 f2"}},
 	// MOVLPD/MOVHPD xmm, m64 have no register form (unprefixed: MOVHLPS/MOVLHPS)
 	{"movlpd xmm, xmm", "0f 12 c1", []string{"66"}, []string{"", "f3", "f2"}},
@@ -73,9 +73,9 @@ var pfxForms = []pfxForm{
 	{"movhpd xmm, xmm", "0f 16 c1", []string{"66", "f2"}, []string{"", "f3"}},
 	{"movhpd xmm, m64", "0f 16 03", []string{"f2"}, []string{"", "66", "f3"}},
 	// 0F 38 / 0F 3A: 66 only, and not with F3 or F2 as well
-	{"pshufb", "0f 38 00 c1", []string{"", "f3", "f2", "66 f3", "66 f2"}, []string{"66"}},
+	{"pshufb", "0f 38 00 c1", []string{"f3", "f2", "66 f3", "66 f2"}, []string{"", "66"}},
 	{"pmovzxbw", "0f 38 30 c1", []string{"", "f3", "66 f3", "66 f2"}, []string{"66"}},
-	{"palignr", "0f 3a 0f c1 01", []string{"", "f2", "66 f3", "66 f2"}, []string{"66"}},
+	{"palignr", "0f 3a 0f c1 01", []string{"f2", "66 f3", "66 f2"}, []string{"", "66"}},
 	{"roundsd", "0f 3a 0b c1 00", []string{"", "f3", "66 f3", "66 f2"}, []string{"66"}},
 	// MOVBE (none, 66) and CRC32 (F2, 66 F2) share 0F 38 F0/F1; F3 is neither
 	{"movbe r, m", "0f 38 f0 03", []string{"f3", "66 f3"}, []string{"", "66", "f2", "66 f2"}},

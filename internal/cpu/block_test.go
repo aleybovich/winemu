@@ -51,6 +51,7 @@ type outcome struct {
 	RIP, Flags    uint64
 	ICount        uint64
 	X             [16]Vec
+	MXCSR         uint32
 	data          []byte
 	code          []byte // the code chunk (self-modifying code)
 	shared        []byte // every shared-section view, in address order
@@ -71,7 +72,7 @@ func runOutcome(c *CPU, n int) (o outcome) {
 
 // outcomeOf is c's outcome after a run that panicked with r (nil: none).
 func outcomeOf(c *CPU, r any) (o outcome) {
-	o.R, o.RIP, o.Flags, o.ICount, o.X = c.R, c.RIP, c.Flags, c.ICount, c.X
+	o.R, o.RIP, o.Flags, o.ICount, o.X, o.MXCSR = c.R, c.RIP, c.Flags, c.ICount, c.X, c.MXCSR
 	o.data = c.Mem.ReadBytes(tData, mem.ChunkSize)
 	o.code = c.Mem.ReadBytes(tCode, mem.ChunkSize)
 	for _, rg := range c.Mem.Regions() {
@@ -114,6 +115,9 @@ func diffOutcome(a, b outcome) string {
 	}
 	if a.X != b.X {
 		s += " XMM"
+	}
+	if a.MXCSR != b.MXCSR {
+		s += fmt.Sprintf(" MXCSR %#x/%#x", a.MXCSR, b.MXCSR)
 	}
 	if !bytes.Equal(a.data, b.data) {
 		s += " memory"

@@ -79,7 +79,9 @@ func TestJITExitRecordFootprint(t *testing.T) {
 // (J2e6 translates 584 instead of 539 of the 600 blocks, with longer prefixes: more and different exits)
 // re-recorded deliberately for J3b (dead record stores: the exit offsets moved; the same 3870 exits)
 // re-recorded deliberately for MA1 (probe reuse: the exits' offsets move with the code)
-const goldenExitTables = "a7952953610ab9f149d4848ab3647c53a006fca8bc42f2a22737609f5c2bf6c8"
+// re-recorded deliberately for the paged-table probe (out-of-line code before the exits: their offsets move; the same 3870 exits)
+// re-recorded deliberately for the executor's lookup helpers (less out-of-line code before the exits: their offsets move; the same 3870 exits)
+const goldenExitTables = "3a9cb48870276f630c6b77603cb10a2583e425709554d50bb632653cac5d6086"
 
 // Every exit of every translation of the corpus, looked up from its address
 // as ExecBlock does, decodes to what base-21's records held; no other

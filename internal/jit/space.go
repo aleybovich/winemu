@@ -40,6 +40,14 @@ type space struct {
 	broken Broken
 	count  bool
 
+	// noFP: a thread of the address space runs in the exact floating-point
+	// mode (cpu.CPU.FPExact), so plans end before the kinds whose native code
+	// is the default mode's (fpMode in sse2.go); fpSeen is the value of calls
+	// when ExecBlock last saw such a thread
+	noFP   bool
+	calls  uint64
+	fpSeen uint64
+
 	epoch   uint64 // bumped by flush: a translation (or handle) of another epoch is gone
 	cache   map[*cpu.Block]*translation
 	regions [][]slotRef             // the live translations by arena offset: regions[o>>regionShift] holds those whose slot starts in that region, sorted (exitAt)
@@ -127,6 +135,9 @@ func (sp *space) lookup(b *cpu.Block) (t *translation, decline bool) {
 	if b.Len() == 0 || !supported(b.Op(0), flagsUnknown) {
 		return nil, true
 	}
+	if sp.noFP && fpMode(b.Op(0)) { // for as long as the space is in this mode
+		return nil, false
+	}
 	if t := sp.cache[b]; t != nil {
 		return t, false
 	}
@@ -159,7 +170,7 @@ func (sp *space) lookup(b *cpu.Block) (t *translation, decline bool) {
 			}
 			if err == nil {
 				if st.mode == ReuseVerify {
-					sp.verify(t, b, sp.tr.plan(b))
+					sp.verify(t, b, sp.plan(b))
 				}
 				sp.x.tplHits.Add(1)
 				sp.register(b, t)
@@ -168,7 +179,7 @@ func (sp *space) lookup(b *cpu.Block) (t *translation, decline bool) {
 			// any other failure: translate
 		}
 	}
-	p := sp.tr.plan(b)
+	p := sp.plan(b)
 	t, err := sp.tr.translate(sp.ar, sp.x.layout, &sp.x.lay, b, p, sp.broken, sp.count)
 	if errors.Is(err, ErrArenaFull) { // flush everything, then once more
 		sp.flush()
@@ -189,6 +200,45 @@ func (sp *space) lookup(b *cpu.Block) (t *translation, decline bool) {
 	}
 	sp.register(b, t)
 	return t, false
+}
+
+// plan plans b for the space's settings.
+func (sp *space) plan(b *cpu.Block) plan {
+	p := sp.tr.plan(b)
+	if sp.noFP {
+		for i := range p.n {
+			if fpMode(p.ops[i]) {
+				p.n, p.stop = i, cpu.ExitUntranslated
+				break
+			}
+		}
+	}
+	return p
+}
+
+// fpCalls is the number of ExecBlock calls without a thread in the exact
+// floating-point mode after which a space translates the fpMode kinds again.
+const fpCalls = 1 << 16
+
+// setFP follows the floating-point mode of the calling thread (exact): a
+// space with native floating-point code is flushed before a thread in the
+// exact mode runs in it, and one that has not seen such a thread for fpCalls
+// calls is flushed back. The mode of a thread cannot change inside native
+// code (only LDMXCSR, FXRSTOR, XRSTOR and API code change it, all of them
+// exits), so the check at the call is enough.
+func (sp *space) setFP(exact bool) {
+	sp.calls++
+	switch {
+	case exact:
+		sp.fpSeen = sp.calls
+		if !sp.noFP {
+			sp.flush()
+			sp.noFP = true
+		}
+	case sp.noFP && sp.calls-sp.fpSeen >= fpCalls:
+		sp.flush()
+		sp.noFP = false
+	}
 }
 
 // register enters t, a new translation of b in sp's arena (translated, or

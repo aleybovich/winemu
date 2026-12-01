@@ -11,6 +11,8 @@ package win
 
 import (
 	"io"
+
+	"winemu/internal/cpu"
 )
 
 // ioCall holds the arguments of one transfer.
@@ -219,8 +221,17 @@ func (e *Emu) writeFile(h uint64, c ioCall) uint64 {
 	if c.count != 0 {
 		e.Mem.W32(c.count, 0)
 	}
+	if w := e.Cur.pipeW; w != nil {
+		e.Cur.pipeW = nil
+		if e.inWait() { // executed again
+			return e.pipeWritten(fo, w, c)
+		}
+	}
 	if fo == nil {
 		return e.fail(errInvalidHandle)
+	}
+	if fo.pipe != nil {
+		return e.pipeWrite(fo, c)
 	}
 	if fo.console == 2 {
 		e.crt.flushStd()
@@ -262,6 +273,80 @@ func (e *Emu) writeFile(h uint64, c ioCall) uint64 {
 		code = winErr(err)
 	}
 	return e.ioDone(fo, c, code, got)
+}
+
+// pipeWrite writes to an anonymous pipe; the thread waits for what does not
+// fit into it.
+func (e *Emu) pipeWrite(fo *fileObj, c ioCall) uint64 {
+	w, ok := fo.pipe.write(e.Mem.ReadBytes(c.buf, int(c.n)), e.waitsForPipe(fo))
+	if !ok {
+		return e.ioDone(fo, c, errBrokenPipe, 0)
+	}
+	if w == nil {
+		return e.ioDone(fo, c, 0, int(c.n))
+	}
+	ov := c.ov
+	if c.nt != nil {
+		ov = c.nt.iosb
+	}
+	e.blockIO(fo, ov, w.ready, false)
+	e.Cur.pipeW = w
+	return 0
+}
+
+// pipeWriteCRT writes to an anonymous pipe for the C runtime, whose calls
+// cannot be executed again: the thread waits after the call (writeWait).
+func (e *Emu) pipeWriteCRT(fo *fileObj, b []byte) (int, error) {
+	w, ok := fo.pipe.write(b, e.waitsForPipe(fo))
+	if !ok {
+		return 0, io.ErrClosedPipe
+	}
+	if w != nil {
+		if o := e.Cur.wrote; o != nil {
+			o.finish(0, false)
+		}
+		e.Cur.wrote = w
+	}
+	return len(b), nil
+}
+
+// waitsForPipe reports whether a write to the pipe fo may wait. The thread
+// that ends the process does not: all others stand still until it has ended.
+func (e *Emu) waitsForPipe(fo *fileObj) bool {
+	return !fo.pipeNowait.Load() && e.ldr.exitThread != e.Cur
+}
+
+// writeWait returns the builtin that a CRT call which has written to a pipe
+// returns through. The result of the call stays in RAX.
+func (e *Emu) writeWait() uint64 {
+	return e.stub("winemu", "__write_wait", func(e *Emu) uint64 {
+		t := e.Cur
+		if w := t.wrote; w != nil {
+			if !w.ready() {
+				e.block(w.ready, infinite)
+				return 0
+			}
+			w.finish(0, false)
+			t.wrote = nil
+		}
+		return t.CPU.R[cpu.RAX]
+	})
+}
+
+// pipeWritten ends the write w that waited.
+func (e *Emu) pipeWritten(fo *fileObj, w *pipeWrite, c ioCall) uint64 {
+	cancelled := e.ioCancelled()
+	e.endWaitIf()
+	done := w.finish(int(c.n), cancelled)
+	switch {
+	case fo == nil: // closed meanwhile
+		return e.fail(errInvalidHandle)
+	case done:
+		return e.ioDone(fo, c, 0, int(c.n))
+	case cancelled:
+		return e.ioDone(fo, c, errOperationAborted, 0)
+	}
+	return e.ioDone(fo, c, errBrokenPipe, 0)
 }
 
 // fileIOEx checks the arguments of ReadFileEx and WriteFileEx: an OVERLAPPED

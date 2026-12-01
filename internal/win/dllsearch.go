@@ -236,12 +236,21 @@ func (e *Emu) moduleByHost(host string) *Module {
 // loadDLL loads (or returns an already loaded) module; native DLLs are
 // searched in dirs (host directories, nil: the order of the load in
 // progress, or the standard one).
-func (e *Emu) loadDLL(name string, dirs []string) (*Module, error) {
+func (e *Emu) loadDLL(name string, dirs []string, mode loadMode) (*Module, error) {
+	// a module loaded without its imports gets them now
+	loaded := func(m *Module) (*Module, error) {
+		if mode == loadFull {
+			if err := e.resolveModule(m); err != nil {
+				return nil, fmt.Errorf("%s: %w", m.Name, err)
+			}
+		}
+		return m, nil
+	}
 	name = strings.TrimSpace(name)
 	key := normDLL(name)
 	known := alwaysBuiltin(key)
 	if m := e.modByName[key]; m != nil && (known || !hasDirPart(name)) {
-		return m, nil
+		return loaded(m)
 	}
 	if dirs == nil {
 		if dirs = e.dll.cur; dirs == nil {
@@ -251,9 +260,9 @@ func (e *Emu) loadDLL(name string, dirs []string) (*Module, error) {
 	if !known {
 		if host := e.findDLLFile(dllFileName(name), dirs); host != "" {
 			if m := e.moduleByHost(host); m != nil {
-				return m, nil
+				return loaded(m)
 			}
-			return e.loadNativeFile(host)
+			return e.loadNativeFile(host, mode)
 		}
 	}
 	// emulated DLLs live in system32: not found under another path
@@ -304,55 +313,6 @@ func (e *Emu) loadBuiltin(key string) *Module {
 		return e.makeBuiltin(key, &apiTable{name: key, funcs: map[string]*apiDef{}, ords: map[uint32]string{}}, false)
 	}
 	return nil
-}
-
-// dropModules undoes a failed load: the native modules registered since
-// there were n modules (and ntls TLS modules) are unmapped again.
-func (e *Emu) dropModules(n, ntls int) {
-	keep := e.modules[:n:n]
-	for _, m := range e.modules[n:] {
-		if !m.Native {
-			keep = append(keep, m)
-			continue
-		}
-		for key, mm := range e.modByName {
-			if mm == m {
-				delete(e.modByName, key)
-			}
-		}
-		e.removeLdrEntry(m)
-		e.Mem.Unmap(m.Base)
-	}
-	e.modules = keep
-	if len(e.tlsModules) > ntls {
-		for _, t := range e.threads {
-			if arr := e.Mem.R64(t.TEB + 0x58); arr != 0 {
-				for i := ntls; i < len(e.tlsModules); i++ {
-					if e.heapSize(arr) >= 8*uint64(i+1) {
-						e.Mem.W64(arr+8*uint64(i), 0)
-					}
-				}
-			}
-		}
-		e.tlsModules = e.tlsModules[:ntls]
-	}
-	for _, t := range e.threads {
-		t.CPU.InvalidateCode()
-	}
-}
-
-// removeLdrEntry unlinks m from the PEB loader lists.
-func (e *Emu) removeLdrEntry(mod *Module) {
-	if mod.ldrEntry == 0 {
-		return
-	}
-	for i := range uint64(3) {
-		link := mod.ldrEntry + i*0x10
-		next, prev := e.Mem.R64(link), e.Mem.R64(link+8)
-		e.Mem.W64(prev, next)
-		e.Mem.W64(next+8, prev)
-	}
-	mod.ldrEntry = 0
 }
 
 // ---------------------------------------------------------------------------

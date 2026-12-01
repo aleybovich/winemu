@@ -15,15 +15,16 @@ import (
 // whole NUL-terminated string out of guest memory on every call, which is
 // quadratic when a program walks a long buffer with strtol/strstr. These
 // helpers read small blocks and stop as soon as the answer is known. A block
-// never crosses a memory chunk boundary, so they fault (like a native scan)
-// only if the string itself runs into unmapped memory.
+// never crosses a page boundary (the unit of access: mem commit state), so
+// they fault (like a native scan) only if the string itself runs into
+// unmapped or uncommitted memory.
 
 const scanMaxBlock = 4096
 
 // readBlock copies up to len(buf) guest bytes at a, stopping at the end of
-// a's chunk, and returns the filled part.
+// a's page, and returns the filled part.
 func readBlock(m *mem.Memory, a uint64, buf []byte) []byte {
-	room := mem.ChunkSize - a&(mem.ChunkSize-1)
+	room := mem.PageSize - a&(mem.PageSize-1)
 	b := buf[:min(uint64(len(buf)), room)]
 	m.Read(a, b)
 	return b
@@ -86,14 +87,14 @@ func cstrLenN(m *mem.Memory, a, n uint64) uint64 {
 // The compares and searches below follow one rule: they access no byte that
 // the plain C loop (one element of a, then the same element of b, stop at the
 // first difference, terminator or bound) does not access. Whether a load
-// faults is decided per chunk, so a block that stays inside the chunk of its
+// faults is decided per page, so a block that stays inside the page of its
 // first byte in every operand faults exactly when the loop does, at the same
-// address. The guest bodies (guestcrt.go) behave the same.
+// address.
 
 // pairBlock returns how many bytes of a and b, at most n and limit, can be
-// read as one block each: neither block crosses a chunk boundary.
+// read as one block each: neither block crosses a page boundary.
 func pairBlock(a, b, n, limit uint64) uint64 {
-	return min(n, limit, mem.ChunkSize-a&(mem.ChunkSize-1), mem.ChunkSize-b&(mem.ChunkSize-1))
+	return min(n, limit, mem.PageSize-a&(mem.PageSize-1), mem.PageSize-b&(mem.PageSize-1))
 }
 
 // cstrCmp compares the strings at a and b, each cut at its terminator and
@@ -268,7 +269,7 @@ func cstrMapped(m *mem.Memory, a uint64, s []byte) (_ []byte, ok bool) {
 			return s, true
 		}
 		s = append(s, c)
-		if a++; a&(mem.ChunkSize-1) == 0 && !m.CanAccess(a, 1) {
+		if a++; a&(mem.PageSize-1) == 0 && !m.CanAccess(a, 1) {
 			return nil, false
 		}
 	}
@@ -468,7 +469,7 @@ func numToken(m *mem.Memory, p uint64, wide bool, dst []byte) []byte {
 	var buf [256]byte
 	for a := p; ; {
 		var b []byte
-		if mem.ChunkSize-a&(mem.ChunkSize-1) < 2 { // unit straddles two chunks
+		if mem.PageSize-a&(mem.PageSize-1) < 2 { // unit straddles two pages
 			binary.LittleEndian.PutUint16(buf[:2], m.R16(a))
 			b = buf[:2]
 		} else {

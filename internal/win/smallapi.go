@@ -87,21 +87,20 @@ func (e *Emu) growFind(h uint64) int {
 	return -1
 }
 
-// enumResourceNames implements EnumResourceNames(Ex)A/W.
-func (e *Emu) enumResourceNames(wide bool) uint64 {
-	hmod, typ, fn, lp := e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3)
+// resNames lists the names of the resources of a type.
+func (e *Emu) resNames(hmod uint64, typ resKey) (names []resKey, code uint32) {
+	defer resFault(&code)
 	rs, code := e.resourceSection(hmod)
 	if code != 0 {
-		return e.fail(code)
+		return nil, code
 	}
-	td, ok := e.resFind(rs, rs, e.resKeyArg(typ, wide))
+	td, ok := e.resFind(rs, rs, typ)
 	if !ok {
-		return e.fail(errResTypeNotFound)
+		return nil, errResTypeNotFound
 	}
-	var names []uint64
 	e.resEntries(td, func(n, _ uint32) bool {
 		if n&0x80000000 == 0 {
-			names = append(names, uint64(n&0xFFFF)) // MAKEINTRESOURCE
+			names = append(names, resKey{id: n & 0xFFFF})
 			return true
 		}
 		s := rs + uint64(n&0x7FFFFFFF)
@@ -109,15 +108,38 @@ func (e *Emu) enumResourceNames(wide bool) uint64 {
 		for i := range u {
 			u[i] = e.Mem.R16(s + 2 + 2*uint64(i))
 		}
-		a := e.heapAlloc(uint64(2*len(u)+2), true)
-		if wide {
-			e.Mem.WriteUnits(a, append(u, 0))
-		} else {
-			e.Mem.WriteCStr(a, string(utf16.Decode(u)))
-		}
-		names = append(names, a)
+		names = append(names, resKey{name: string(utf16.Decode(u)), isStr: true})
 		return true
 	})
+	return names, 0
+}
+
+// enumResourceNames implements EnumResourceNames(Ex)A/W.
+func (e *Emu) enumResourceNames(wide bool) uint64 {
+	hmod, typ, fn, lp := e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3)
+	tk, ok := e.resKeyArg(typ, wide)
+	if !ok {
+		return e.fail(errInvalidParameter)
+	}
+	keys, code := e.resNames(hmod, tk)
+	if code != 0 {
+		return e.fail(code)
+	}
+	var names []uint64
+	for _, k := range keys {
+		switch u := utf16.Encode([]rune(k.name)); {
+		case !k.isStr:
+			names = append(names, uint64(k.id)) // MAKEINTRESOURCE
+		case wide:
+			a := e.heapAlloc(uint64(2*len(u)+2), true)
+			e.Mem.WriteUnits(a, append(u, 0))
+			names = append(names, a)
+		default:
+			a := e.heapAlloc(uint64(len(k.name)+1), true)
+			e.Mem.WriteCStr(a, k.name)
+			names = append(names, a)
+		}
+	}
 	stopped := false
 	for _, n := range names {
 		if uint32(e.CallGuest(fn, hmod, typ, n, lp)) == 0 {

@@ -14,7 +14,8 @@ package jit
 // with no address computation, no table load and no straddle test.
 //
 // Exactness. rAnc != 0 means: the anchor's lookup hit chunk C in table T
-// for A, and every address of [A+lo, A+hi) is in C (offset test below), so
+// for A (C is then fully committed: a hit in the paged table, emitWay,
+// leaves rAnc = 0), and every address of [A+lo, A+hi) is in C (offset test below), so
 // the access [A+off, A+off+n) with lo <= off, off+n <= hi neither leaves C
 // nor straddles; its host address is rAnc+off. The full lookup of the same
 // access would hit the same entry: native code never writes the tables and
@@ -54,6 +55,7 @@ package jit
 
 import (
 	"errors"
+	"fmt"
 
 	"winemu/internal/cpu"
 	"winemu/internal/jit/a64"
@@ -312,19 +314,19 @@ type pendingAccess struct {
 	disp       uint64
 	table, ctr uintptr
 	n          int
-	miss, slow a64.Label
+	miss       a64.Label
 }
 
 // reuseTail is the out-of-line full lookup and access of a reused access
 // whose anchor range was not in one chunk (emitReuse).
 type reuseTail struct {
-	lab, back, miss, slow a64.Label
-	base                  uint8
-	disp                  uint64
-	table, ctr            uintptr
-	n                     int
-	reg                   a64.Reg
-	store                 bool
+	lab, back, miss a64.Label
+	base            uint8
+	disp            uint64
+	table, ctr      uintptr
+	n               int
+	reg             a64.Reg
+	store           bool
 }
 
 // ancFix is the out-of-line "range not in one chunk" of an anchor.
@@ -377,15 +379,19 @@ func (e *emitter) refOp(v cpu.OpView, n int) bool {
 //	back:
 //	...
 //	fix: MOV X16, #0 ; B back   (out of line)
-func (e *emitter) makeAnchor(table uintptr, n int) {
+//
+// It reports whether it made the anchor. A lookup that hit the paged table
+// skips this code and leaves rAnc = 0 (emitWay): the pages of a paged
+// chunk are checked per access.
+func (e *emitter) makeAnchor(table uintptr, n int) bool {
 	rf := e.rf
 	e.rf = memRefState{}
 	if !rf.on || e.cur >= len(e.plan) {
-		return
+		return false
 	}
 	pl := e.plan[e.cur]
 	if !pl.on || pl.lo > 0 || pl.hi < int64(n) || pl.lo < -reuseSpan || pl.hi > reuseSpan {
-		return
+		return false
 	}
 	a := e.a
 	a.ADD(rAnc, rHost, rOff)
@@ -405,6 +411,7 @@ func (e *emitter) makeAnchor(table uintptr, n int) {
 	e.anc = anchor{on: true, store: table == e.l.StoreTable, base: rf.base, bias: int64(rf.disp), lo: pl.lo, hi: pl.hi}
 	e.ancOp = e.cur
 	e.nAnc++
+	return true
 }
 
 // reuseAddr is the address operand of a reused n-byte access at rAnc+off
@@ -431,7 +438,7 @@ func (e *emitter) reuse(r a64.Reg, n int, store bool) {
 		e.err = errors.New("jit: reused access without its lookup")
 		return
 	}
-	t := reuseTail{lab: a.NewLabel(), back: a.NewLabel(), miss: p.miss, slow: p.slow,
+	t := reuseTail{lab: a.NewLabel(), back: a.NewLabel(), miss: p.miss,
 		base: p.base, disp: p.disp, table: p.table, ctr: p.ctr, n: n, reg: r, store: store}
 	a.CBZ(rAnc, t.lab)
 	if e.count {
@@ -450,13 +457,40 @@ func (e *emitter) reuse(r a64.Reg, n int, store bool) {
 }
 
 // emitReuse emits the full path of a reused access (translate's Tail): the
-// address, the lookup as without reuse (its miss: the op's slow-path exit,
-// or the shared variant, which finds rM), the access, and back.
+// address, the lookup as without reuse, the access, and back. This code is
+// out of line and runs only when the anchor's range was not in one chunk or
+// the chunk is paged, so the lookup is a call of the executor's complete one
+// (emitLookupHelper, cpu.JITExit.Lookup) instead of a copy of it:
+//
+//	(X6 = the address)
+//	ADR  X8, ret
+//	LDR  X11, [X19, #lookup]    (the table and width)
+//	BR   X11                    comes back to ret (miss) or ret+4 (hit)
+//	ret: B miss                 the op's slow-path exit, or the shared
+//	                            variant, which finds rM; also a straddle
+//	(counter, as lookupAt)
+//	(the access at [X8, X10])
+//	B    back
 func (e *emitter) emitReuse(t reuseTail) {
 	a := e.a
 	a.Bind(t.lab)
 	e.addReg(rM, t.base, t.disp)
-	e.lookupAt(t.table, t.n, t.miss, t.slow, t.ctr)
+	c, ok := pagedClass(t.n)
+	if !ok {
+		e.err = fmt.Errorf("jit: no lookup helper for an access of %d bytes", t.n)
+		return
+	}
+	ret := a.NewLabel()
+	a.ADR(rHost, ret)
+	a.LDR(rHit, e.off(e.l.ExitLookup+8*uintptr(e.storeKind(t.table)*cpu.JITPagedClasses+c)))
+	a.BR(rHit)
+	a.Bind(ret)
+	a.B(t.miss)
+	if e.count {
+		a.LDR(rHit, e.off(t.ctr))
+		a.ADDImm(rHit, rHit, 1)
+		a.STR(rHit, e.off(t.ctr))
+	}
 	if t.store {
 		e.storeAt(t.reg, t.n, host())
 	} else {

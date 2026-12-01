@@ -17,7 +17,7 @@ import (
 	"winemu/internal/win"
 )
 
-const version = "0.3.0"
+const version = "0.3.1"
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `winemu %s - run 64-bit Windows console programs

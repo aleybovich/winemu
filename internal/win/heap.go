@@ -94,9 +94,6 @@ func (h *Heap) freeBlock(a uint64) bool {
 	delete(h.blocks, a)
 	if b.big {
 		h.e.Mem.Unmap(a)
-		for _, t := range h.e.threads {
-			t.CPU.InvalidateCode()
-		}
 		return true
 	}
 	h.free[b.cap] = append(h.free[b.cap], a)

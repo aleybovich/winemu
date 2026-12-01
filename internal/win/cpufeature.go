@@ -4,9 +4,7 @@ package win
 // ProcessorFeatures array of KUSER_SHARED_DATA. It agrees with the emulated
 // CPUID (internal/cpu): a feature CPUID does not advertise is not reported.
 // Features without a CPUID bit of their own (PAE and NX are part of 64-bit
-// Windows, FASTFAIL of Windows 8) are as on every x64 Windows 10. MMX is
-// advertised by CPUID and baseline x86-64, so it is reported although the
-// register forms of MMX instructions are not executed (they raise #UD).
+// Windows, FASTFAIL of Windows 8) are as on every x64 Windows 10.
 func processorFeature(f uint32) bool {
 	switch f {
 	case 2, // PF_COMPARE_EXCHANGE_DOUBLE (CX8)

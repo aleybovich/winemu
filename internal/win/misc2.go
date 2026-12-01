@@ -57,7 +57,7 @@ func (e *Emu) amsgExit(code uint32) {
 	if m, ok := msgs[code]; ok {
 		fmt.Fprintf(e.Opt.Stderr, "- %s\r\n", m)
 	}
-	e.exitProcess(255)
+	e.shutdown(255)
 }
 
 func init() {
@@ -74,6 +74,7 @@ func init() {
 			locks[n] = l
 		}
 		if l.owner != nil && l.owner != e.Cur {
+			e.exitLocked()
 			e.block(func() bool { return l.owner == nil }, infinite)
 			return 0
 		}
@@ -180,57 +181,98 @@ const (
 	errResDataNotFound = 1812
 	errResTypeNotFound = 1813
 	errResNameNotFound = 1814
+	errResLangNotFound = 1815
 	errResEnumUserStop = 15106
 )
 
-// resKey is a resource type or name: an integer id, or a string matched
-// case-insensitively ("#123" is the id 123).
+// resKey is a resource type or name: an integer id or an uppercase string,
+// which is compared as it is (the resource compiler stores uppercase).
 type resKey struct {
 	id    uint32
 	name  string
 	isStr bool
 }
 
-func (e *Emu) resKeyArg(p uint64, wide bool) resKey {
+// resKeyArg reads a type or name argument; "#123" is the id 123. It fails
+// for an id that has more than 16 bits.
+func (e *Emu) resKeyArg(p uint64, wide bool) (resKey, bool) {
 	if p < 0x10000 {
-		return resKey{id: uint32(p)}
+		return resKey{id: uint32(p)}, true
 	}
 	s := e.CStr(p)
 	if wide {
 		s = e.WStr(p)
 	}
 	if strings.HasPrefix(s, "#") {
-		if n, err := strconv.ParseUint(s[1:], 10, 16); err == nil {
-			return resKey{id: uint32(n)}
+		s = strings.TrimLeft(s[1:], " \t")
+		n := 0
+		for n < len(s) && '0' <= s[n] && s[n] <= '9' {
+			n++
+		}
+		if n == 0 { // as RtlUnicodeStringToInteger has it
+			return resKey{}, !strings.HasPrefix(s, "-")
+		}
+		id, err := strconv.ParseUint(s[:n], 10, 16)
+		return resKey{id: uint32(id)}, err == nil
+	}
+	return resKey{name: strings.ToUpper(s), isStr: true}, true
+}
+
+// resKeys reads the type and the name argument of an API.
+func (e *Emu) resKeys(typ, name uint64, wide bool) (t, n resKey, ok bool) {
+	n, ok = e.resKeyArg(name, wide)
+	if ok {
+		t, ok = e.resKeyArg(typ, wide)
+	}
+	return t, n, ok
+}
+
+// resModule finds the module or data-file mapping with the handle hmod.
+func (e *Emu) resModule(hmod uint64) *Module {
+	if hmod == 0 {
+		return e.exe
+	}
+	mods := e.modules
+	if hmod&3 != 0 { // LoadLibraryEx data-file mappings
+		mods = e.ldr.data
+	}
+	for _, m := range mods {
+		if m.Base == hmod&^3 {
+			return m
 		}
 	}
-	return resKey{name: s, isStr: true}
+	return nil
 }
 
 // resourceSection returns the address of the module's resource directory.
 func (e *Emu) resourceSection(hmod uint64) (uint64, uint32) {
-	var mod *Module
-	if hmod == 0 {
-		mod = e.exe
-	} else {
-		for _, m := range e.modules {
-			if m.Base == hmod&^3 { // low bits: LoadLibraryEx data-file mappings
-				mod = m
-				break
-			}
-		}
-	}
+	mod := e.resModule(hmod)
 	if mod == nil {
 		return 0, errModNotFound
 	}
 	m, b := e.Mem, mod.Base
 	opt := b + uint64(m.R32(b+0x3C)) + 24
-	if m.R16(opt) != 0x20B || m.R32(opt+108) < 3 {
+	dirs := opt + 112
+	switch m.R16(opt) {
+	case 0x20B:
+	case 0x10B: // 32-bit, in a data-file mapping
+		dirs = opt + 96
+	default:
 		return 0, errResDataNotFound
 	}
-	rva, size := m.R32(opt+112+16), m.R32(opt+112+20)
+	if m.R32(dirs-4) < 3 {
+		return 0, errResDataNotFound
+	}
+	rva, size := m.R32(dirs+16), m.R32(dirs+20)
 	if rva == 0 || size == 0 {
 		return 0, errResDataNotFound
+	}
+	if mod.flat {
+		off, ok := mod.PE.FileOffset(rva)
+		if !ok {
+			return 0, errResDataNotFound
+		}
+		return b + uint64(off), 0
 	}
 	return b + uint64(rva), 0
 }
@@ -262,7 +304,7 @@ func (e *Emu) resFind(rs, dir uint64, k resKey) (uint64, bool) {
 			for i := range u {
 				u[i] = e.Mem.R16(s + 2 + 2*uint64(i))
 			}
-			match = k.isStr && strings.EqualFold(string(utf16.Decode(u)), k.name)
+			match = k.isStr && string(utf16.Decode(u)) == k.name
 		} else {
 			match = !k.isStr && name&0xFFFF == k.id
 		}
@@ -274,23 +316,36 @@ func (e *Emu) resFind(rs, dir uint64, k resKey) (uint64, bool) {
 	return found, found != 0
 }
 
+// resLangsOf lists the languages of a resource.
+func (e *Emu) resLangsOf(hmod uint64, typ, name resKey) (langs []uint64, code uint32) {
+	defer resFault(&code)
+	rs, code := e.resourceSection(hmod)
+	if code != 0 {
+		return nil, code
+	}
+	td, ok := e.resFind(rs, rs, typ)
+	if !ok {
+		return nil, errResTypeNotFound
+	}
+	nd, ok := e.resFind(rs, td, name)
+	if !ok {
+		return nil, errResNameNotFound
+	}
+	e.resEntries(nd, func(n, _ uint32) bool { langs = append(langs, uint64(n&0xFFFF)); return true })
+	return langs, 0
+}
+
 // enumResourceLanguages implements EnumResourceLanguages(Ex)A/W.
 func (e *Emu) enumResourceLanguages(wide bool) uint64 {
 	hmod, typ, name, fn, lp := e.Arg(0), e.Arg(1), e.Arg(2), e.Arg(3), e.Arg(4)
-	rs, errc := e.resourceSection(hmod)
-	if errc != 0 {
-		return e.fail(errc)
-	}
-	td, ok := e.resFind(rs, rs, e.resKeyArg(typ, wide))
+	tk, nk, ok := e.resKeys(typ, name, wide)
 	if !ok {
-		return e.fail(errResTypeNotFound)
+		return e.fail(errInvalidParameter)
 	}
-	nd, ok := e.resFind(rs, td, e.resKeyArg(name, wide))
-	if !ok {
-		return e.fail(errResNameNotFound)
+	langs, code := e.resLangsOf(hmod, tk, nk)
+	if code != 0 {
+		return e.fail(code)
 	}
-	var langs []uint64
-	e.resEntries(nd, func(n, _ uint32) bool { langs = append(langs, uint64(n&0xFFFF)); return true })
 	for _, l := range langs {
 		if uint32(e.CallGuest(fn, hmod, typ, name, l, lp)) == 0 {
 			return e.fail(errResEnumUserStop)

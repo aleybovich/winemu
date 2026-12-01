@@ -80,14 +80,18 @@ func (e *Emu) tpWaitFor(o tpObj, cancel bool) uint64 {
 func tpInstance(t *Thread) uint64 { return t.StackBase - 0x40 }
 
 // callbackReturned runs the actions registered by the callback that has
-// just returned on this thread (SetEventWhenCallbackReturns, ...).
-func (e *Emu) callbackReturned() {
+// just returned on this thread (SetEventWhenCallbackReturns, ...). False: one
+// of them has to wait, the API call is executed again.
+func (e *Emu) callbackReturned() bool {
 	t := e.Cur
 	for len(t.onReturn) > 0 {
 		f := t.onReturn[0]
+		if !f(e) {
+			return false
+		}
 		t.onReturn = t.onReturn[1:]
-		f(e)
 	}
+	return true
 }
 
 // ftWait converts a pool due time (FILETIME; negative: relative) to a time.
@@ -694,14 +698,25 @@ func init() {
 	whenReturned := func(name string, f func(e *Emu, arg, arg2 uint64)) {
 		reg(k, name, func(e *Emu) uint64 {
 			a, b := e.Arg(1), e.Arg(2)
-			e.Cur.onReturn = append(e.Cur.onReturn, func(e *Emu) { f(e, a, b) })
+			e.Cur.onReturn = append(e.Cur.onReturn, func(e *Emu) bool { f(e, a, b); return true })
 			return 0
 		})
 	}
 	whenReturned("SetEventWhenCallbackReturns", func(e *Emu, h, _ uint64) { e.signal(h) })
 	whenReturned("ReleaseMutexWhenCallbackReturns", func(e *Emu, h, _ uint64) { e.signal(h) })
 	whenReturned("LeaveCriticalSectionWhenCallbackReturns", func(e *Emu, cs, _ uint64) { e.csLeave(cs) })
-	whenReturned("FreeLibraryWhenCallbackReturns", func(*Emu, uint64, uint64) {}) // as FreeLibrary
+	reg(k, "FreeLibraryWhenCallbackReturns", func(e *Emu) uint64 {
+		h := e.Arg(1)
+		e.Cur.onReturn = append(e.Cur.onReturn, func(e *Emu) bool {
+			if !e.ldrEnter() {
+				return false
+			}
+			defer e.ldrLeave(e.Cur)
+			e.freeModule(h)
+			return true
+		})
+		return 0
+	})
 	whenReturned("ReleaseSemaphoreWhenCallbackReturns", func(e *Emu, h, n uint64) {
 		for range uint32(n) {
 			e.signal(h)

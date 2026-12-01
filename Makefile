@@ -35,12 +35,13 @@ testbins: gotestbins ctestbins
 	cd testdata/src && $(ZIGCC) -O2 t_input.c -o ../bin/t_input.exe
 	cd testdata/src && $(ZIGCC) -O2 t_bench.c -o ../bin/t_bench.exe
 	cd testdata/src && $(ZIGCC) -O2 -shared mylib.c -o ../bin/mylib.dll -Wl,--out-implib,/tmp/libmylib.a
+	cd testdata/src && $(ZIGCC) -O2 -shared dll_plug.c -o ../bin/dll_plug.dll
 	cd testdata/src && $(ZIGCC) -O2 usedll.c -o ../bin/usedll.exe -L/tmp -lmylib
 	cd testdata/src && $(ZIGCC) -O2 t_console.c -o ../bin/t_console.exe
 	cd testdata/src && $(ZIGCC) -O2 child.c -o ../bin/child.exe
 	cd testdata/src && $(ZIGCC) -O2 parent.c -o ../bin/parent.exe
 	cd testdata/src/gohello && GOOS=windows GOARCH=amd64 $(GO) build -o ../../bin/gohello.exe .
-	rm -f testdata/bin/*.pdb
+	rm -f testdata/bin/*.pdb testdata/bin/dll_plug.lib
 
 # Guest test programs, picked up by convention (no Makefile edit needed):
 #   testdata/src/go/<name>/*.go     -> testdata/bin/<name>.exe  (package main, part of this module)

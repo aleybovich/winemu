@@ -43,8 +43,9 @@ func (e *Emu) startPoolThread(w poolWork) (*Thread, error) {
 	if err != nil {
 		return nil, err
 	}
-	t.xop = w
+	t.pool = w
 	t.name = "pool"
+	t.kernel = true // until it calls back
 	e.handles.close(t.Handle)
 	t.Handle = 0
 	return t, nil
@@ -54,42 +55,70 @@ func (e *Emu) startPoolThread(w poolWork) (*Thread, error) {
 // the return address of the guest calls it makes.
 func (e *Emu) poolEntry() uint64 {
 	ret := e.stub("winemu", "__pool_return", func(e *Emu) uint64 {
-		e.callbackReturned()
-		e.Cur.xop.(poolWork).returned(e)
+		if !e.callbackReturned() {
+			return 0
+		}
+		e.Cur.pool.returned(e)
 		e.Cur.CPU.RIP = e.poolEntry()
 		e.skipRet = true
 		return 0
 	})
 	return e.stub("winemu", "__pool_thread", func(e *Emu) uint64 {
 		t := e.Cur
-		w, ok := t.xop.(poolWork)
-		if !ok {
+		w := t.pool
+		if w == nil {
 			e.exitThread(0)
 		}
 		act, fn, a0, a1 := w.run(e)
 		switch act {
 		case poolExit:
-			t.xop = nil
+			t.pool = nil
 			e.exitThread(0)
 		case poolCall:
-			c := t.CPU
-			sp := (t.StackBase-0x100)&^15 - 8 // as after a call: RSP = 8 mod 16
-			e.Mem.W64(sp, ret)
-			c.R[cpu.RSP] = sp
 			args := []uint64{a0, a1}
 			if pa, ok := w.(poolArgs); ok {
 				args = pa.callArgs(e)
 			}
-			regs := []int{cpu.RCX, cpu.RDX, cpu.R8, cpu.R9}
-			for i, v := range args {
-				if i < len(regs) {
-					c.R[regs[i]] = v
-				} else {
-					e.Mem.W64(sp+8+8*uint64(i), v)
+			call := func(e *Emu) {
+				c := t.CPU
+				sp := (t.StackBase-0x100)&^15 - 8 // as after a call: RSP = 8 mod 16
+				e.Mem.W64(sp, ret)
+				c.R[cpu.RSP] = sp
+				regs := []int{cpu.RCX, cpu.RDX, cpu.R8, cpu.R9}
+				for i, v := range args {
+					if i < len(regs) {
+						c.R[regs[i]] = v
+					} else {
+						e.Mem.W64(sp+8+8*uint64(i), v)
+					}
 				}
+				c.RIP = fn
+				e.skipRet = true
 			}
-			c.RIP = fn
-			e.skipRet = true
+			if t.kernel { // its first call: the DLLs are told of the thread first
+				t.kernel = false
+				t.firstCall = call
+				t.CPU.RIP = e.poolAttach()
+				if e.frozen(t) {
+					e.yield()
+				}
+				e.skipRet = true
+				return 0
+			}
+			call(e)
+		}
+		return 0
+	})
+}
+
+// poolAttach returns the builtin that announces a pool thread and makes its
+// first call.
+func (e *Emu) poolAttach() uint64 {
+	return e.stub("winemu", "__pool_attach", func(e *Emu) uint64 {
+		if t := e.Cur; e.threadAttach(t) {
+			call := t.firstCall
+			t.firstCall = nil
+			call(e)
 		}
 		return 0
 	})

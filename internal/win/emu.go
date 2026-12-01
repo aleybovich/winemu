@@ -55,6 +55,11 @@ type Thread struct {
 	StackAlloc uint64
 	crtErrno   uint64 // address of the CRT errno slot (_errno), allocated on first use
 
+	// stackGuarantee is the thread's stack guarantee (SetThreadStackGuarantee,
+	// page aligned): what the guard area of its stacks leaves a handler of
+	// STATUS_STACK_OVERFLOW (stack.go)
+	stackGuarantee uint64
+
 	exited   bool
 	exitCode uint32
 	parked   bool
@@ -77,9 +82,9 @@ type Thread struct {
 	mayPark  bool      // the current call may wait in createFile
 	fread    []byte    // what an fread that waits for more has got
 
-	apcs     []apcCall    // queued user APCs (apc.go)
-	errInfo  uint64       // IErrorInfo of SetErrorInfo
-	onReturn []func(*Emu) // ...WhenCallbackReturns actions (threadpool.go)
+	apcs     []apcCall         // queued user APCs (apc.go)
+	errInfo  uint64            // IErrorInfo of SetErrorInfo
+	onReturn []func(*Emu) bool // ...WhenCallbackReturns actions (threadpool.go)
 
 	suspend    int
 	start      uint64
@@ -89,7 +94,12 @@ type Thread struct {
 	param      uint64
 	booted     bool
 	name       string
-	xop        any // state of a builtin blocking across re-execution, or a pool thread's work (threadpool_wait.go)
+	kernel     bool       // does the work of the kernel: no thread for the guest's DLLs
+	firstCall  func(*Emu) // of a pool thread that is being announced to them
+	xop        any        // state of a builtin blocking across re-execution
+	pool       poolWork   // the work of a pool thread (threadpool_wait.go)
+	pipeW      *pipeWrite // the WriteFile to a pipe the thread waits in
+	wrote      *pipeWrite // what a CRT call wrote to a pipe and the thread waits for after it (writeWait)
 
 	// the last API calls (hle indexes) for the hang dump (hangdump.go);
 	// apiN counts them, entry i is at apiRing[i%hangRingLen]
@@ -97,7 +107,10 @@ type Thread struct {
 	apiN    uint64
 }
 
-type callFrame struct{ want, saveSP uint64 }
+type callFrame struct {
+	want, saveSP uint64
+	guard        *excGuard // or nil
+}
 
 type Emu struct {
 	Opt Options
@@ -111,6 +124,7 @@ type Emu struct {
 	modByName map[string]*Module
 	exe       *Module
 	dll       dllSearch // dllsearch.go
+	ldr       ldrState  // unload.go
 
 	hle        []*hleEntry
 	stubCache  map[string]uint64
@@ -140,6 +154,12 @@ type Emu struct {
 	exeHost  string
 	exitCode uint32
 	started  time.Time
+
+	// stackDefault is the stack reservation of the image (SizeOfStackReserve,
+	// clamped): the main thread's, and that of threads and fibers created
+	// without one (stack.go)
+	stackDefault uint64
+
 	// kuserAt is when the KUSER times were last written, in the units of
 	// the cadence clock (updateKUSER in process.go). Counter clock
 	// (kuserTickInterval != 0, darwin/arm64): the raw kuserTick() value
@@ -149,14 +169,15 @@ type Emu struct {
 	// started, a real Duration.
 	kuserAt time.Duration
 
-	tlsModules []*Module
+	tlsModules []*Module // by slot; nil: free
 	tlsSlots   [1088]bool
 	fls        flsState
 
-	vectored        []uint64
-	unhandledFilter uint64
-	funcTables      []dynFuncTable
-	growTables      map[uint64]dynFuncTable // growable ones, by handle (smallapi.go)
+	vectored         []uint64
+	continueHandlers []uint64
+	unhandledFilter  uint64
+	funcTables       []dynFuncTable
+	growTables       map[uint64]dynFuncTable // growable ones, by handle (smallapi.go)
 
 	warned map[string]bool
 	tr     *tracer
@@ -215,6 +236,7 @@ func newEmu(opt Options, k *Kernel, pid, parent uint32) *Emu {
 		pollDelay: time.Millisecond, idleTimer: time.NewTimer(time.Hour),
 	}
 	e.idleTimer.Stop()
+	e.Mem.OnRelease = e.invalidateCode
 	e.proc = k.newProcess(e, pid, parent)
 	e.handles = newHandles()
 	e.handles.p = e.proc
@@ -223,6 +245,15 @@ func newEmu(opt Options, k *Kernel, pid, parent uint32) *Emu {
 	}
 	e.hle = append(e.hle, nil) // index 0 unused
 	return e
+}
+
+// invalidateCode drops the fetch caches of the process's CPUs. The memory
+// calls it after every decommit and unmap (mem.Memory.OnRelease), whoever
+// made it: this process, or another one under this one's run lock.
+func (e *Emu) invalidateCode() {
+	for _, t := range e.threads {
+		t.CPU.InvalidateCode()
+	}
 }
 
 func (e *Emu) logf(format string, a ...any) {
@@ -297,7 +328,13 @@ func (e *Emu) hyper(c *cpu.CPU, idx uint32) {
 		e.skipRet = false
 		return
 	}
+	if t.waiting { // the call returns
+		e.endWaitOf(t)
+	}
 	c.R[cpu.RAX] = r
+	if t.wrote != nil {
+		c.RIP = e.writeWait() // instead of the thunk's RET, it has one too
+	}
 }
 
 func (e *Emu) callHLE(h *hleEntry) (r uint64) {
@@ -413,7 +450,7 @@ func (e *Emu) protect(f func()) (r any) {
 
 // runnable reports whether t can run now (and resolves expired waits).
 func (e *Emu) runnable(t *Thread, now time.Time) bool {
-	if t.exited || t.parked || t.suspend > 0 {
+	if t.exited || t.parked || t.suspend > 0 || e.frozen(t) {
 		return false
 	}
 	if !t.waiting {
@@ -427,6 +464,26 @@ func (e *Emu) runnable(t *Thread, now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+// pickThread returns the next runnable thread in turn (nil: none) and the
+// number of runnable threads.
+func (e *Emu) pickThread(now time.Time) (pick *Thread, runnable int) {
+	n, first := len(e.threads), e.rr
+	for i := range n {
+		t := e.threads[(first+i)%n]
+		if t.exited {
+			continue
+		}
+		if e.runnable(t, now) {
+			if pick == nil {
+				pick = t
+				e.rr = (first + i + 1) % n
+			}
+			runnable++
+		}
+	}
+	return pick, runnable
 }
 
 // schedule runs threads until owner reaches its callback sentinel at wantSP,
@@ -456,25 +513,8 @@ func (e *Emu) schedule(owner *Thread, wantSP uint64) {
 		g0 := e.k.gen.Load() // before looking at any wait condition
 		now := time.Now()
 		e.pollNet(now)
-		var pick *Thread
-		n := len(e.threads)
-		live := 0
-		runnableCount := 0
-		for i := 0; i < n; i++ {
-			t := e.threads[(e.rr+i)%n]
-			if t.exited {
-				continue
-			}
-			live++
-			if e.runnable(t, now) {
-				if pick == nil {
-					pick = t
-					e.rr = (e.rr + i + 1) % n
-				}
-				runnableCount++
-			}
-		}
-		if live == 0 {
+		pick, runnableCount := e.pickThread(now)
+		if (pick == nil || pick.kernel) && !e.alive(nil) {
 			if owner != nil {
 				panic(threadGone{})
 			}
@@ -513,7 +553,7 @@ func (e *Emu) idle(g0 uint64, now time.Time) {
 	var earliest time.Time
 	host := e.netEventsActive() // pollNet may set a WSAEventSelect event
 	for _, t := range e.threads {
-		if t.exited || !t.waiting {
+		if t.exited || !t.waiting || e.frozen(t) {
 			continue
 		}
 		host = host || t.waitHost
@@ -610,6 +650,9 @@ func (e *Emu) finishThread(t *Thread, code uint32) {
 	}
 	t.exited = true
 	t.exitCode = code
+	if !t.kernel {
+		e.exitCode = code // of the process, if it is the last one
+	}
 	t.gone.Store(true)
 	t.dropHostRead()
 	e.k.notify()
@@ -649,8 +692,9 @@ func (e *Emu) blockHost(ready func() bool, timeoutMs uint32) {
 
 // waitState returns (resumed, timedOut) for a re-executed blocking call and
 // clears the wait state.
-func (e *Emu) endWait() (timedOut bool) {
-	t := e.Cur
+func (e *Emu) endWait() (timedOut bool) { return e.endWaitOf(e.Cur) }
+
+func (e *Emu) endWaitOf(t *Thread) (timedOut bool) {
 	timedOut = t.waitTimedOut
 	t.waiting = false
 	t.wait = nil
@@ -669,8 +713,13 @@ func (e *Emu) yield() { e.Cur.CPU.Stop = true }
 
 // CallGuest calls a guest function with the Windows x64 ABI from inside an
 // API implementation and returns RAX.
-func (e *Emu) CallGuest(fn uint64, args ...uint64) uint64 {
+func (e *Emu) CallGuest(fn uint64, args ...uint64) uint64 { return e.callGuest(nil, fn, args...) }
+
+func (e *Emu) callGuest(guard *excGuard, fn uint64, args ...uint64) uint64 {
 	t := e.Cur
+	if t.waiting { // the call waited before; the function may wait itself
+		e.endWait()
+	}
 	c := t.CPU
 	saveRIP := c.RIP
 	saveIP0 := c.IP0
@@ -696,7 +745,7 @@ func (e *Emu) CallGuest(fn uint64, args ...uint64) uint64 {
 	c.R[cpu.RSP] = sp
 	c.RIP = fn
 	want := sp + 8
-	t.callFrames = append(t.callFrames, callFrame{want: want, saveSP: saveSP})
+	t.callFrames = append(t.callFrames, callFrame{want, saveSP, guard})
 	defer func() { t.callFrames = t.callFrames[:len(t.callFrames)-1] }()
 	e.schedule(t, want)
 	e.Cur = t
@@ -722,16 +771,14 @@ func (e *Emu) initSpecialThunks() {
 		return 0
 	})
 	e.exitThunk = e.stub("winemu", "__thread_return", func(e *Emu) uint64 {
-		code := uint32(e.Cur.CPU.R[cpu.RAX])
-		if e.Cur == e.threads[0] {
-			e.exitProcess(code)
-		}
-		e.exitThread(code)
+		e.exitThread(uint32(e.Cur.CPU.R[cpu.RAX])) // the first thread's too, as RtlUserThreadStart
 		return 0
 	})
 	e.bootThunk = e.stub("winemu", "__thread_start", func(e *Emu) uint64 {
 		t := e.Cur
-		e.threadAttach(t)
+		if !e.threadAttach(t) {
+			return 0
+		}
 		e.runAPCs() // queued before the thread began to run
 		c := t.CPU
 		c.R[cpu.RCX] = t.param
@@ -743,11 +790,12 @@ func (e *Emu) initSpecialThunks() {
 
 // newThread creates a guest thread (not yet started if suspended).
 func (e *Emu) newThread(start, param uint64, stackSize uint64) (*Thread, error) {
-	if stackSize < 0x100000 {
-		stackSize = 0x100000
-	}
-	stackSize = (stackSize + 0xFFFF) &^ 0xFFFF
-	r, err := e.Mem.Alloc(stackSize, mem.PageReadWrite, mem.MemPrivate, "stack")
+	return e.newThreadStack(start, param, e.stackReserve(stackSize, false))
+}
+
+// newThreadStack is newThread with a stack of reserve bytes (stack.go).
+func (e *Emu) newThreadStack(start, param uint64, reserve uint64) (*Thread, error) {
+	r, limit, err := e.allocStack(reserve, 0, "stack")
 	if err != nil {
 		return nil, err
 	}
@@ -761,7 +809,7 @@ func (e *Emu) newThread(start, param uint64, stackSize uint64) (*Thread, error) 
 		CPU:        e.newCPU(),
 		TEB:        tr.Base,
 		StackBase:  r.Base + r.Size,
-		StackLimit: r.Base,
+		StackLimit: limit,
 		StackAlloc: r.Base,
 		start:      start,
 		param:      param,
@@ -780,9 +828,37 @@ func (e *Emu) newThread(start, param uint64, stackSize uint64) (*Thread, error) 
 	return t, nil
 }
 
+// exitThread is ExitThread; the last thread ends the process.
 func (e *Emu) exitThread(code uint32) {
-	e.threadDetach(e.Cur)
+	t := e.Cur
+	if t.kernel {
+		panic(threadExit{code: code})
+	}
+	if e.lastThread(t) {
+		e.shutdown(code)
+	}
+	if !e.ldrEnter() { // the API call is not executed again, this is
+		t.CPU.R[cpu.RCX] = uint64(code)
+		t.CPU.RIP = e.stub("winemu", "__thread_exit", func(e *Emu) uint64 {
+			e.exitThread(e.Arg32(0))
+			return 0
+		})
+		panic(contextRestored{})
+	}
+	e.threadDetach(t)
 	panic(threadExit{code: code})
+}
+
+// shutdown is ExitProcess; exitProcess ends the process as it is.
+func (e *Emu) shutdown(code uint32) {
+	switch x := e.ldr.exitThread; {
+	case x == nil:
+		e.ldr.exitCode = code
+		e.detachDLLs()
+	case x != e.Cur && !x.exited: // another thread is at it
+		panic(threadExit{code: code})
+	}
+	e.exitProcess(code)
 }
 
 func (e *Emu) exitProcess(code uint32) {

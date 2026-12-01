@@ -99,6 +99,9 @@ func (c *CRT) writeFd(fd int, b []byte) (int, error) {
 	if ent.append && fo.f != nil && fo.console == 0 {
 		fo.f.Seek(0, io.SeekEnd)
 	}
+	if fo.pipe != nil && !c.quiet {
+		return c.e.pipeWriteCRT(fo, b)
+	}
 	return c.e.fileWrite(fo, b)
 }
 
@@ -152,10 +155,23 @@ func (c *CRT) flush(f *cfile) bool {
 	return true
 }
 
+// flushAll and flushStd are for winemu itself, which flushes where the C
+// runtime does not: that must not make the thread wait for the reader of a
+// pipe.
 func (c *CRT) flushAll() {
-	if c == nil {
-		return
+	if c != nil {
+		c.quietly(c.flushFiles)
 	}
+}
+
+func (c *CRT) quietly(flush func()) {
+	defer func(q bool) { c.quiet = q }(c.quiet)
+	c.quiet = true
+	flush()
+}
+
+// flushFiles is fflush(NULL).
+func (c *CRT) flushFiles() {
 	seen := map[*cfile]bool{}
 	for _, f := range c.files {
 		if !seen[f] && !f.closed {
@@ -169,8 +185,10 @@ func (c *CRT) flushStd() {
 	if c == nil {
 		return
 	}
-	c.flush(c.files[c.iob+48])
-	c.flush(c.files[c.iob+96])
+	c.quietly(func() {
+		c.flush(c.files[c.iob+48])
+		c.flush(c.files[c.iob+96])
+	})
 }
 
 func (c *CRT) fwrite(f *cfile, b []byte) int {
@@ -1174,7 +1192,7 @@ func init() {
 	})
 	fflush := func(e *Emu) uint64 {
 		if e.Arg(0) == 0 {
-			c(e).flushAll()
+			c(e).flushFiles()
 			return 0
 		}
 		f := c(e).file(e.Arg(0))
@@ -1185,7 +1203,7 @@ func init() {
 	}
 	reg(u, "fflush", fflush)
 	reg(u, "_fflush_nolock", fflush)
-	reg(u, "_flushall", func(e *Emu) uint64 { c(e).flushAll(); return uint64(len(c(e).files)) })
+	reg(u, "_flushall", func(e *Emu) uint64 { c(e).flushFiles(); return uint64(len(c(e).files)) })
 	fread := func(e *Emu) uint64 {
 		buf, size, n := e.Arg(0), e.Arg(1), e.Arg(2)
 		f := c(e).file(e.Arg(3))
@@ -1864,7 +1882,7 @@ func init() {
 		return 0
 	})
 	reg(u, "_pipe", func(e *Emu) uint64 {
-		p := &pipeBuf{}
+		p := &pipeBuf{size: pipeSize(e.Arg32(1))}
 		r := e.handles.add(&fileObj{pipe: p, kind: filePipe})
 		w := e.handles.add(&fileObj{pipe: p, pipeW: true, kind: filePipe})
 		text := e.Arg32(2)&0x8000 == 0
